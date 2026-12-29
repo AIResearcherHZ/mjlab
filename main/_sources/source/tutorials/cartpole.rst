@@ -369,7 +369,7 @@ This goes in ``__init__.py``:
         task_id="Mjlab-Cartpole-Swingup",
         env_cfg=cartpole_swingup_env_cfg(),
         play_env_cfg=cartpole_swingup_env_cfg(play=True),
-        rl_cfg=cartpole_ppo_runner_cfg(),
+        rl_cfg=cartpole_ppo_runner_cfg(swing_up=True),
     )
 
 Train:
@@ -378,11 +378,11 @@ Train:
 
     uv run train Mjlab-Cartpole-Swingup --env.scene.num-envs 4096
 
-Play back a trained checkpoint, either from a local file or a W&B run:
+Play back the newest local checkpoint, or one from a W&B run:
 
 .. code-block:: bash
 
-    uv run play Mjlab-Cartpole-Swingup --checkpoint-file logs/rsl_rl/cartpole/model_500.pt
+    uv run play Mjlab-Cartpole-Swingup --checkpoint-file latest
     uv run play Mjlab-Cartpole-Swingup --wandb-run-path <user/project/run_id>
 
 .. figure:: ../_static/tutorials/cartpole_training_curve.png

@@ -8,6 +8,504 @@ Upcoming version (not yet released)
 Added
 ^^^^^
 
+- Added ``SimulationCfg.render_backend`` to render cameras and raycast sensors with
+  OptiX (``"optix"``), and an ``optix`` extra that installs it (Python 3.12).
+- Added ``Entity.find_tendons_by_actuator_names()`` and
+  ``Entity.find_sites_by_actuator_names()``, and a ``preserve_order`` argument to
+  ``Entity.find_joints_by_actuator_names()``.
+- Added ``play --checkpoint-file latest`` to load the last checkpoint of the newest
+  local run. Contribution by @Kaweees.
+- Added ``GridPatternCfg.offset`` to shift the ray grid in the local frame. A positive
+  ``z`` lets a height scan see terrain above the frame.
+- ``GridPatternCfg.resolution`` accepts a per-axis ``(x, y)`` tuple.
+- Added a ``cu126`` extra (``uv sync --extra cu126``) that installs torch built for
+  CUDA 12.6, for machines whose NVIDIA driver is older than 580. It does not include
+  kernels for Blackwell GPUs.
+- Added ``SimulationCfg.graph_conditional`` to toggle MuJoCo Warp's CUDA graph
+  conditional nodes, which require CUDA 12.4 or newer.
+- Added ``SimulationCfg.nccdmax`` to set the number of convex collision detection
+  contacts allocated per world separately from ``nconmax``. Contribution by
+  @bd-pmorais.
+- ``RslRlBaseRunnerCfg.logger`` accepts the import path of an
+  ``rsl_rl.utils.LogWriter`` subclass, e.g. ``"my_pkg.writers:MyLogWriter"``.
+- Added ``RewardManager.term_rewards`` and ``RewardManager.get_term()`` for the
+  per-term reward vector from the last step :issue:`1223`.
+- Added ``MjlabOnPolicyRunner.get_export_metadata()`` so custom runners can add
+  fields to the exported ONNX metadata by overriding it, and
+  ``MjlabOnPolicyRunner.export_onnx_on_save`` to export ONNX on every checkpoint.
+  The velocity, manipulation and tracking runners now share this export path.
+- The Unitree G1 model limits ankle roll and pitch jointly, with fixed tendons that
+  model the coupled mechanical stops of the push-rod ankle.
+- Added ``ManagerBasedRlEnvCfg.capture_terminal_observations`` to store the pre-reset
+  observation of done environments in ``extras["terminal"]`` :issue:`1026`.
+
+Changed
+^^^^^^^
+
+- Upgraded MuJoCo and MuJoCo Warp to 4.2.0. MuJoCo Warp 4.1 keeps body, inertia, geom
+  and site orientations as quaternions only, so ``sim.data`` no longer has ``xmat``,
+  ``ximat``, ``geom_xmat`` or ``site_xmat``. Read ``xquat``, ``xiquat``,
+  ``geom_xquat`` and ``site_xquat`` instead. Geom and site quaternions in
+  ``EntityData`` and the frame quaternions in ``RayCastData`` now come from these
+  fields directly, so their sign can differ from before.
+- ``CommandTerm._update_metrics`` is now optional.
+- Entities with ball joints now raise an error at construction. Previously joint
+  indices after the ball joint were silently wrong :issue:`475`.
+- The G1 and Go1 velocity, G1 tracking and cartpole task variants now log to separate
+  experiment directories, e.g. ``g1_velocity_flat`` and ``g1_velocity_rough``, so
+  ``latest`` and ``--agent.resume`` no longer load another variant's checkpoint. Runs
+  under the old names need an explicit checkpoint path or a renamed directory.
+- Removed ``solmix`` from ``GeomCfg`` and ``CollisionCfg``. MuJoCo 4.1 removed the
+  per-geom ``solmix`` attribute.
+- ``demo`` downloads its checkpoint and motion from a GitHub release instead of
+  Google Cloud Storage.
+- Removed deprecated TorchScript API usage across the codebase:
+
+  - ``LearnedMlpActuator`` now loads ``torch.export`` (``.pt2``) archives saved
+    with ``torch.export.save()`` instead of TorchScript files.
+  - ONNX policy export now uses PyTorch's default ``torch.export``-based exporter
+    with ``external_data=False`` instead of the legacy ``dynamo=False``
+    TorchScript exporter, and bumps ``onnxscript`` to ``>=0.7.2``.
+  - Removed ``@torch.jit.script`` decorators from ``mjlab.utils.lab_api.math``.
+- Upgraded MuJoCo and MuJoCo Warp to 4.0.1. mjlab now depends on ``mujoco-core``
+  instead of ``mujoco``. To upgrade an existing environment, run
+  ``uv sync --reinstall-package mujoco-core``: removing ``mujoco`` deletes files that
+  ``mujoco-core`` shares with it.
+- ``EntityData`` position accessors read positions directly, avoiding unused
+  quaternion calculations and full-pose allocations.
+- ``requires_model_fields`` no longer takes ``recompute``: the event manager infers
+  which derived constants to recompute from the listed fields, using MuJoCo Warp's
+  ``set_const`` groups. ``RecomputeLevel`` is removed, and
+  ``sim.recompute_constants()`` takes ``mujoco_warp.SetConstGroup`` flags.
+- ``dr.geom_size`` now recomputes broadphase bounds with ``set_const`` after the event
+  fires. Calling it directly no longer updates ``geom_rbound`` and ``geom_aabb``.
+- Regex keys in ``init_state.joint_pos``/``joint_vel``, ``posture_target`` and spec
+  config ``*_names_expr`` fields now match whole names, so ``"joint1"`` no longer
+  matches ``joint10``. Keys in ``joint_pos``, ``joint_vel`` or ``posture_target`` that
+  match no joint now raise. Contribution by @saikishor.
+- Tracking body velocity rewards rotate the reference by the anchor yaw offset and
+  are renamed from ``motion_global_body_*`` to ``motion_relative_body_*``.
+- Heightfield terrains now lay hfield rows along y and columns along x, as MuJoCo
+  expects. Non-square sub-terrains are no longer stretched with flat patches off the
+  terrain; square ones are mirrored across x=y for a given seed.
+- ``PinholeCameraPatternCfg`` rays now follow MuJoCo's image layout (row 0 at the top,
+  through pixel centers), matching ``CameraSensor``. Previously the image was flipped.
+- Bumped ``mujoco`` and ``mujoco-warp`` from 3.11 to 3.16 and raised the
+  ``warp-lang`` floor to 1.15.
+- ``BuiltinDcMotorActuatorCfg`` PID gains are now in torque space, following
+  MuJoCo 3.14. VELOCITY mode requires ``damping > 0`` and ``stiffness = 0``, and
+  VOLTAGE mode rejects ``voltage_limit`` and ``slew_rate``.
+- Task runners upload exported ONNX policies through the log writer instead of
+  ``wandb.save``, and name the run in the ONNX metadata after the log directory.
+- Bumped ``rsl-rl-lib`` from 5.5.0 to 5.5.1. This removes the need for capping
+  ``wandb`` below 0.29.
+
+- Bumped ``rsl-rl-lib`` from 5.4.2 to 5.5.0. This update removes the ``logger_type``
+  attribute of the ``rsl_rl.utils.Logger``, so code that previously checked
+  ``logger.logger_type`` must instead check the type of ``logger.writer``.
+
+Fixed
+^^^^^
+
+- Joint actions now respect ``BaseActionCfg.preserve_order``.
+- Actions now only select targets driven by an actuator of their transmission type.
+- ``project_points()`` now keeps the leading dimension for a batch of one and
+  returns unbatched projections without an extra dimension.
+- YAM RGB and depth cube-lifting tasks now use separate experiment directories,
+  ``yam_lift_cube_rgb`` and ``yam_lift_cube_depth``.
+- The RSL-RL wrapper no longer bootstraps through true terminations that
+  coincide with a time limit.
+- ``EntityData.gravity_vec_w`` now initializes from normalized model gravity, so
+  orientation observations, rewards, and terminations respect tilted gravity
+  :issue:`1318`.
+- Resetting an environment before its first step now reports zero for ``max``
+  and ``last`` metrics instead of negative infinity or the previous episode's value.
+- Domain randomization of body poses, centers of mass, masses and ``qpos0`` now keeps
+  equality constraint anchors (``eq_data``) and tracking camera and light references
+  per world. Previously every world used world 0's values.
+- ``--agent.resume`` with multiple GPUs now loads the latest previous run. The
+  checkpoint, including a W&B download, is now resolved once before the workers start.
+- Randomizing ``geom_size``, ``geom_pos``, ``geom_quat`` or ``site_pos`` in models
+  with spatial tendons now recomputes tendon rest lengths and inverse weights, and
+  randomizing ``site_pos`` or ``site_quat`` with site transmission actuators now
+  recomputes ``actuator_acc0``.
+- ``Simulation`` no longer raises ``nconmax overflow`` when an entity penetrates the
+  scene at its spec pose. ``play Mjlab-Velocity-Rough-Unitree-G1`` failed this way on
+  some random terrains. Contribution by @VihaanAgarwal.
+- ``dr.cam_pos``, ``dr.cam_quat``, ``dr.light_pos`` and ``dr.light_dir`` now update
+  tracking cameras and lights, and viewers show them at each world's pose.
+- DR terms that list ``jnt_pos`` or ``jnt_axis`` in ``requires_model_fields`` now
+  recompute the derived inertia constants.
+- Tactile sensors on mesh geoms now raise the documented ``ValueError`` when taxels
+  miss the convex hull. A ray parallel to a hull face, such as the side faces of an
+  axis-aligned box mesh, was counted as a hit, so the grid landed on the extended
+  face plane outside the geom.
+- ``BuiltinPdActuator`` now sends position and velocity targets to the right
+  elements when ``EntityCfg.sort_actuators=True``. Contribution by @saikishor.
+- Pinhole ray patterns created from an intrinsic matrix now respect both focal
+  lengths and an off-center principal point.
+- Observations no longer read sensor data cached before the ``forward()`` at the
+  end of ``step()``, which made contact observations depend on whether another
+  environment reset that step. The simulation now invalidates sensor caches
+  whenever its data changes. Reported by @Chr0mium24 in :issue:`1309`.
+- ``export-scene`` no longer deletes a non-empty ``--output-dir``. Pass
+  ``--overwrite True`` to replace a previous export. Contribution by @saikishor.
+- ``upright`` now uses the root body when ``asset_cfg`` selects no bodies, instead
+  of raising a shape error on multi-body entities. Contribution by @yunyv.
+- ``reset(env_ids=...)`` no longer adds a step of tracking error to the
+  ``error_vel_xy`` and ``error_vel_yaw`` metrics of the velocity command in the
+  environments it does not reset. With ``auto_reset=False`` and a partial reset on
+  most steps, these metrics were close to double their true value.
+- Delayed position actuators now hold the post-reset joint positions until the
+  first action arrives, instead of driving toward 0 for their first ``lag``
+  physics steps after every reset. Targets set during the reset are kept.
+- Additive observation bias now preserves scalar and multidimensional observation
+  shapes. Spatial dimensions no longer cause broadcasting errors or share biases
+  across environments, and partial resets only resample the selected environments.
+- ``quat_slerp`` no longer modifies its second input when selecting the shortest
+  rotation path, preserving input views and allowing inputs that require gradients.
+- ``csv_to_npz`` now computes angular velocities for two-frame motions, including
+  clips reduced to two frames by cropping or resampling.
+- Preserve mesh convex hull vertex limits when merging non-first mesh variants.
+- ``posture`` and ``variable_posture`` now pair each joint with its own ``std`` when
+  ``asset_cfg.preserve_order=True``.
+- ``apply_body_impulse`` now applies ``body_point_offset`` in the body frame, as
+  documented, instead of the body's principal inertia frame.
+- ``play --no-terminations`` no longer raises for tasks that use
+  ``termination_curriculum`` :issue:`1272`.
+- ``NoiseModelWithAdditiveBias`` no longer crashes on the first reset when
+  ``bias_noise_cfg`` has per-dimension (tuple) ranges.
+- ``configure_torch_backends`` no longer breaks the ``torch.compile`` max-autotune modes.
+- ``export-scene`` and ``Scene.write`` once again copy entity mesh files into
+  ``assets/``. Exporting an asset_zoo robot wrote only ``scene.xml``, which then
+  failed to load.
+- The cartpole ``small_control`` reward term now matches dm_control, which reaches 0
+  at the control margin (``value_at_margin=0``) instead of 0.1.
+- ONNX policy metadata now exports the real ``joint_stiffness`` and ``joint_damping``
+  for every actuator type, with zeros where there is no such gain, and only for joints
+  driven by a configured actuator.
+- Partial environment resets now preserve untouched environments' actuator delay
+  histories, lag schedules, and control outputs in both explicit and automatic
+  resets :issue:`1216`.
+- Pose interpolation returns both endpoints when no intermediate poses are
+  requested and preserves small nonzero rotations along the path.
+- ``VideoRecorder`` now evaluates ``episode_trigger`` only at the start of an episode,
+  so a recording no longer restarts mid-episode and overwrites the video.
+- ``VariantEntityCfg`` now builds convex hulls for every variant's collision meshes, not
+  only the first variant's :issue:`1399`.
+- ``dr.pd_gains`` and ``dr.effort_limits`` now randomize the actuators selected by
+  ``actuator_names``. Previously they could randomize others or raise an ``IndexError``.
+  Reported by @Hadrien-Cornier.
+- String-keyed ``dr.geom_size`` and isotropic ``dr.pair_friction`` ranges now
+  post-process only the matched geoms and pairs, not the whole ``asset_cfg`` selection.
+- ``joint_pos=None`` now reads an entity's own slots of the scene keyframe as float32.
+  Previously it read the wrong slots in multi-entity scenes and returned float64.
+- ``Entity.write_mocap_pose_to_sim`` no longer crashes with ``env_ids=None`` when
+  there is more than one environment.
+- The tracking ``evaluate`` script no longer scores each episode's last step,
+  where the robot has already been auto-reset, which inflated the tracking errors.
+- Multi-cube lifting rewards now read the target cube's current position instead of
+  the previous step's.
+- The viewer now resets recurrent policy hidden state for environments that terminate
+  or time out. Previously it only reset the policy when the user pressed the reset
+  button, so each auto-reset environment kept the previous episode's memory :issue:`1222`.
+- ``--agent.wandb-tags`` no longer drops tags with wandb 0.30. Tags were passed through
+  the ``WANDB_TAGS`` env var, which wandb ignores once ``wandb.setup()`` has run, so
+  runs were left untagged (the nightly benchmark filters on its ``nightly`` tag).
+- Capped ``wandb`` below 0.29, which removed the ``start_method`` setting still passed
+  by ``rsl-rl-lib`` and crashed training runs launched with ``--logger wandb``.
+- ``distribution="gaussian"`` domain randomization now draws an independent value per
+  environment. ``sample_gaussian`` ignored its ``size`` argument when ``mean``/``std``
+  were tensors, so every environment received the same sample :issue:`1168`.
+- ``FlatPatchSamplingCfg(patch_radius=0)`` no longer collapses every patch to the
+  sub-terrain center. The edge-exclusion mask sliced ``arr[-0:]``, which is
+  ``arr[0:]``, so it cleared the entire valid mask :issue:`1171`.
+- ``NoiseModelWithAdditiveBias`` now draws a fresh bias on every reset. It applied
+  ``bias_noise_cfg`` to the previous episode's bias instead of to zero, so with the
+  default ``"add"`` operation the per-episode bias performed a random walk and grew
+  well beyond the configured range over the course of training. The first episode's
+  bias with ``sample_bias_per_component=True`` is no longer the sum of two draws.
+- ``feet_swing_height`` now zeroes ``peak_heights`` on environment reset. Previously it
+  defined no ``reset`` method, so an episode ending with a foot in the air carried that
+  swing's peak height into the first landing of the next episode and corrupted the
+  landing penalty and ``Metrics/peak_height_mean``.
+- ``csv_to_npz`` now keeps the last frame of the input motion. Previously the
+  resampled motion stopped one output step short and never reached the final pose.
+- ``DelayBuffer`` now samples a lag on the first step after creation or reset.
+  Previously, with ``update_period > 0`` or ``hold_prob > 0``, environments could run
+  with zero delay at the start of every episode, even with ``min_lag == max_lag``.
+- ``DelayBuffer(per_env=False)`` now draws the ``hold_prob`` decision once for the
+  whole batch. Previously it was drawn per environment, so environments stopped
+  sharing a lag.
+- Envs sampled by ``rel_forward_envs`` now keep their straight command. Previously,
+  if an env was also sampled as a heading or world frame env, its yaw rate was
+  replaced by a heading turn or its velocity by the world frame sample.
+- ``MaterialCfg.geom_names_expr`` now assigns the material to all matching unnamed
+  geoms. Previously it looked up matched names via ``spec.geom(name)``, which always
+  returned the first unnamed geom and left any remaining unnamed geoms unchanged.
+- ``train`` now falls back to the CPU with a warning when no CUDA GPU is found, e.g.
+  on macOS. Previously the default ``--gpu-ids "[0]"`` raised an ``IndexError``
+  unless ``--gpu-ids None`` was passed.
+
+Version 1.6.0 (August 8, 2026)
+------------------------------
+
+.. admonition:: Breaking API changes
+   :class: attention
+
+   - ``CollisionCfg`` now requires ``contype``, ``conaffinity``, ``condim``,
+     and ``priority`` to be explicit instead of silently defaulting to
+     MuJoCo's values, and dict values for these fields must cover every
+     matched geom (add a catch-all ``".*"`` entry).
+   - ``CommandTerm._update_command`` now takes an ``env_ids`` argument:
+     ``None`` on the regular per-step update and the reset environment ids
+     when called from ``reset()``. Custom command terms must add the
+     parameter (construction raises a ``TypeError`` with migration
+     instructions otherwise) and scope any per-step state advance, such as
+     a motion frame index, to ``env_ids``.
+   - ``ViewerConfig`` is now keyword-only; positional construction no
+     longer works.
+
+.. admonition:: Highlights
+   :class: note
+
+   - Upgraded to MuJoCo and MuJoCo Warp 3.11.
+   - Upgraded ``rsl-rl-lib`` to 5.4.2.
+
+Added
+^^^^^
+
+- Added ``GeomCfg``, exposed as the ``geoms`` field on ``EntityCfg``, a spec
+  editor that matches geoms by name and patches their attributes. Supports
+  ``group`` (so a geom can collide without being drawn) and all collision
+  attributes; unset attributes are left untouched. Contribution by
+  @bd-pmorais.
+- Added ``diffuse``, ``specular``, ``ambient``, ``active``, and
+  ``attenuation`` fields to ``LightCfg`` for configuring light color and
+  falloff. Contribution by @bd-pmorais.
+- Added ``random``, ``file``, ``cubefiles``, ``gridsize``, ``gridlayout``,
+  ``nchannel``, ``hflip``, and ``vflip`` fields to ``TextureCfg``, so textures
+  can be loaded from image files instead of only built-in patterns.
+  ``width`` and ``height`` are now optional, since file-based textures take
+  their size from the image. Contribution by @bd-pmorais.
+- Added light domain randomization functions: ``dr.light_diffuse``,
+  ``dr.light_specular``, ``dr.light_ambient``, ``dr.light_attenuation``,
+  ``dr.light_cutoff``, and ``dr.light_exponent``. Contribution by @bd-pmorais.
+- Added ``reduce="sum"`` to ``MetricsTermCfg`` for reporting the accumulated
+  episode total (e.g. episodic reward, total distance traveled) instead of a
+  per-step average. Contribution by @bd-mlutter
+- Added ``ViewerConfig.geom_group`` and ``ViewerConfig.site_group`` to
+  control which geom and site visualization groups the offscreen renderer
+  draws. Defaults match MuJoCo's (groups 0 through 2), so rendering is
+  unchanged unless configured. Contribution by @bd-mlutter.
+- Added ``dr.mat_texid`` to randomize which texture fills a given
+  ``mjtTextureRole`` slot (RGB by default) of each selected material,
+  sampling uniformly from ``asset_cfg.texture_names``. Contribution by
+  @bd-pmorais.
+
+.. figure:: _static/changelog/mat_texid_dr.gif
+   :width: 30%
+
+Changed
+^^^^^^^
+
+- Bumped ``mujoco`` and ``mujoco-warp`` from 3.10 to 3.11, and regenerated the
+  bundled MuJoCo type stubs.
+- Bumped ``rsl-rl-lib`` from 5.4.0 to 5.4.2.
+- ``CollisionCfg`` and ``GeomCfg`` now share one write path, and mjlab warns
+  when a ``GeomCfg`` collision patch is overwritten by a ``CollisionCfg``.
+- Changed the default MuJoCo Warp render background to solid black
+  (``0, 0, 0, 1``), matching MuJoCo's native renderer. Contribution by
+  @bd-pmorais.
+- The offscreen renderer now works on a copy of the ``MjModel``, so its
+  render-only tweaks (extent, shadows, reflections, offscreen size) no
+  longer leak into the shared model. Contribution by @bd-mlutter.
+- ``ViewerConfig`` is now keyword-only, with fields grouped and documented.
+  Contribution by @bd-mlutter.
+- ``ViewerConfig.fovy`` now also applies to the ``ASSET_ROOT`` and
+  ``ASSET_BODY`` tracking cameras instead of being silently ignored; leave
+  it at ``None`` (the default) to keep the model value. Contribution by
+  @bd-mlutter.
+- ``auto_reset`` and an explicit ``reset()`` now leave identical command and
+  event timer state (:issue:`1133`).
+
+Fixed
+^^^^^
+
+- The Viser motion scrubber's Start Here button no longer computes relative
+  body poses from stale pre-scrub kinematics, which could spuriously
+  terminate the episode on the next step.
+- Mid-episode lifting command resamples now refresh kinematics and the
+  multi-cube reward cache, so observations and rewards no longer see
+  pre-teleport object positions for one step after each resample.
+- ``UniformVelocityCommand``'s ``init_velocity_prob`` path no longer writes
+  the previous episode's terminal pose back into the sim on reset. It read
+  derived kinematics before ``forward()`` ran and rewrote the root pose; it
+  now reads only qpos for the orientation and writes only the root velocity.
+- ``init_velocity_prob`` now applies on episode reset only. A mid-episode
+  timer resample used to also teleport the root velocity, which ran after
+  ``step()``'s forward and left velocity observations stale for one step.
+- ``Entity.set_joint_position_target`` and its velocity/effort/tendon/site
+  siblings now select the outer product when both ``env_ids`` and the element
+  ids are tensors, instead of pairing them elementwise.
+- ``MotionCommand`` now refreshes kinematics after a timer-expiry resample
+  (finite ``resampling_time_range``), matching its wraparound path.
+- ``CircularBuffer`` lag retrieval now clamps to the oldest retained frame;
+  a lag beyond the buffer length used to wrap around to a newer frame.
+- Camera sensor caches are now invalidated after ``sense()``, so a
+  pre-sense read with ``clone_data=True`` can no longer pin the previous
+  step's frame into the observations (mirrors the raycast fix for
+  :issue:`998`).
+- ``reset(env_ids=...)`` no longer appends a frame to every env's observation
+  history and delay buffers; only the reset envs receive their post-reset
+  frame. Previously, each manual partial reset gave the other envs a duplicate
+  frame, shortening their effective history and drifting their delay
+  schedules.
+- ``reset(env_ids=...)`` no longer advances stateful commands in
+  environments that were not reset. Previously a partial reset gave every
+  environment an extra command update, so with ``auto_reset=False`` a
+  ``MotionCommand`` reference motion played at twice the normal speed and
+  could teleport non-reset robots via the wraparound resample. The adaptive
+  sampling EMA also no longer folds on resets, matching auto-reset
+  training dynamics. :issue:`1138`
+- Interval event timers are now resampled on episode reset for function-based
+  terms, as documented. Previously the countdown carried across episodes, so a
+  new episode's first ``push_robot`` in the velocity and tracking tasks could
+  fire arbitrarily soon after spawn; with mixed function and class interval
+  terms, reset also wrote into the wrong timer slots. Note this changes push
+  timing relative to earlier training runs, and an interval term whose range
+  exceeds the episode length is now re-armed on every reset and will never
+  fire.
+- ``RayCastSensorCfg.include_geom_groups`` now raises on values outside
+  ``[0, mjNGROUP)`` instead of silently excluding every geom.
+- Geoms with a negative group no longer pick up group 5's visibility toggle in
+  the Viser viewer.
+
+Version 1.5.3 (July 22, 2026)
+-----------------------------
+
+Changed
+^^^^^^^
+
+- The Viser reward bar panel's term cap is now configurable via
+  ``ViewerConfig.reward_bar_max_terms``, so environments with more than 20
+  reward terms can show them all. Defaults to 20, preserving previous behavior.
+  :issue:`1079`
+
+Fixed
+^^^^^
+
+- Bumped ``pillow`` (12.3.0), ``onnx`` (1.22.0), and ``soupsieve`` (2.9.1) in the
+  lockfile to pick up security fixes.
+- Fixed raycast sensor debug visualization and observations lagging one step
+  behind the sensed hits. ``sense()`` rebinds the hit tensors after the cache had
+  already been repopulated by a pre-sense reward read, so ``.data`` returned the
+  previous step's hits; the cache is now invalidated after ``postprocess_rays``.
+  With ``ray_alignment="yaw"`` this made debug rays appear tilted by the foot's
+  per-step motion instead of vertical. :issue:`998`
+- Restored ONNX uploads and W&B run metadata for velocity and manipulation
+  training when using RSL-RL's current ``WandbLogWriter`` logger name.
+- The Viser reward bar panel no longer *silently* drops reward terms beyond
+  ``max_terms``; it now emits a warning listing the hidden terms. Previously
+  environments with more than 20 reward terms had the overflow disappear from
+  the bar panel with no indication. :issue:`1079`
+- Fixed the ``terrain_levels_vel`` curriculum promoting every env from level 0
+  to level 1 on the initial reset, ignoring ``max_init_terrain_level=0``. Before
+  the first step the robot sits at its spawn pose rather than a walked-to
+  position, so the distance check was spurious; terrain levels are now frozen on
+  that first reset. :issue:`1094`
+- Fixed the velocity task's actor ``joint_pos`` observation not being biased by
+  the ``encoder_bias`` domain randomization, so the encoder bias only affected
+  actions and never the observed joint positions. The actor now observes biased
+  joint positions while the critic keeps the true (unbiased) values as
+  privileged information, matching the tracking task.
+  See `discussion #1065 <https://github.com/mujocolab/mjlab/discussions/1065>`_.
+- Hardened ``fit_terrain_normal`` against non-finite raycast hits. A single env
+  with a diverged state produced a NaN/Inf covariance that made
+  ``torch.linalg.eigh`` raise and abort the whole batch; such rows now fall back
+  to the up vector. This stops the hard crash so a diverged env can be reset
+  normally; it does not by itself make a diverged env's downstream reward finite.
+  :issue:`912`
+- Enabled ``obs_normalization`` on the Go1 velocity actor and critic to match
+  the other velocity tasks. Without it, extreme-but-finite observations on rough
+  terrain drove value/policy divergence that eventually surfaced as a
+  ``normal expects all elements of std >= 0.0`` crash. Note that Go1 velocity
+  checkpoints trained before this change carry no normalizer buffers and will no
+  longer load; retrain from scratch. :issue:`870` :issue:`1044` :issue:`1053`
+- Fixed ``ContactSensor`` air-time tracking accumulating float32 sim-clock
+  differences, whose quantization error grows with the clock magnitude and made
+  ``compute_first_contact`` / ``compute_first_air`` miss touchdowns on long runs.
+  The exact float64 substep ``dt`` is now accumulated instead. :issue:`1101`
+- Bumped ``mujoco-warp`` to 3.10.0.3, fixing a CUDA 700 illegal memory access in
+  ``smooth.crb`` triggered by startup mass domain randomization (via
+  ``set_const``) once ``num_envs >= 128`` on consumer Ada GPUs. :issue:`1108`
+
+Version 1.5.2 (July 17, 2026)
+-----------------------------
+
+Fixed
+^^^^^
+
+- Fixed CUDA illegal memory accesses when domain randomization triggers
+  ``set_const`` with multiple environments. ``actuator_acc0`` is now expanded
+  per environment before MuJoCo Warp recomputes it.
+- Fixed ``MaterialCfg.reflectance`` being ignored when building the MuJoCo
+  spec. Contribution by @bd-pmorais.
+
+Version 1.5.1 (July 15, 2026)
+-----------------------------
+
+Added
+^^^^^
+
+- Added ``MeshCfg``, a spec editor that matches mesh assets by name and edits
+  their asset-level attributes. The first attribute is ``maxhullvert``, which
+  caps the collision convex hull's vertex count to lower narrowphase cost.
+- Added ``SimulationCfg.broadphase`` and ``SimulationCfg.broadphase_filter``
+  to configure MuJoCo Warp's broadphase collision algorithm and
+  bounding-volume filters.
+
+Changed
+^^^^^^^
+
+- Enabled skybox rendering for camera sensors. Contribution by @bd-pmorais.
+- Bumped the minimum ``mujoco-warp`` to 3.10.0.2, which fixes ``qfrc_constraint``
+  being populated incorrectly across vectorized environments (:issue:`1086`).
+  Earlier 3.10.0.x releases are no longer supported.
+- Command delay on fusable actuators (ideal PD, DC motor) now applies one shared
+  lag per environment across all fused actuators sharing a delay config, matching
+  the built-in actuator path, rather than an independent lag per actuator group
+  (:issue:`1035`).
+
+Fixed
+^^^^^
+
+- Fixed ``TerrainGenerator`` overwriting custom geom names set by sub-terrain
+  functions with the default ``terrain_{i}`` name. Only unnamed geoms are now
+  auto-named.
+- Fixed ``TorchArray`` not expanding world-shared model fields to ``nworld``
+  with mujoco_warp 3.10.0.2, which allocates them as real size-1 arrays
+  instead of stride-0 broadcast views. Multi-env indexing of fields like
+  ``soft_joint_pos_limits`` raised ``IndexError`` during resets (:issue:`1093`).
+- Fixed ``mdp.bad_orientation`` returning NaN when float32 rounding in
+  ``quat_apply_inverse`` pushed the projected-gravity z-component slightly
+  outside ``[-1, 1]``, making ``torch.acos`` return NaN and silently
+  suppressing the termination for flipped robots. The argument is now clamped
+  to ``[-1, 1]``.
+- Fixed a crash when using command delay on ideal PD (or other custom)
+  actuators whenever ``num_envs`` differed from the number of delayed targets,
+  and fused ideal PD and DC motor actuators sharing a transmission and delay
+  config into a single gather, delay, control-law evaluation, and control
+  write, removing per-group host overhead (:issue:`1035`).
+
+Version 1.5.0 (June 28, 2026)
+-----------------------------
+
+Added
+^^^^^
+
+- Added ``reduce="max"`` to ``MetricsTermCfg`` for reporting episode-peak values
+  (e.g. peak power, peak contact force) without needing stateful wrapper classes.
 - Added ``BuiltinDcMotorActuator``, a native MuJoCo ``<dcmotor>`` wrapper.
   Supports voltage / position / velocity input modes with back-EMF,
   configurable motor constants, and optional integral, slew, inductance,
@@ -24,6 +522,15 @@ Changed
 ^^^^^^^
 
 - Bumped ``rsl-rl-lib`` from 5.2.0 to 5.4.0.
+- Bumped ``mujoco`` and ``mujoco-warp`` to 3.10, both pinned from PyPI. The
+  ``py.mujoco.org`` nightly index and the ``mujoco-warp`` git pin are dropped, so
+  resolution no longer breaks when nightly wheels are garbage-collected.
+
+  .. warning::
+
+     ``SimulationCfg.ls_parallel`` is deprecated and now ignored, since parallel
+     linesearch was removed upstream in MuJoCo Warp. Setting it emits a
+     ``DeprecationWarning``; remove it from any ``SimulationCfg`` you construct.
 - Curriculum-mode terrain difficulty is now deterministic across rows
   and reaches the configured ``difficulty_range`` endpoints
   (:issue:`1027`).
@@ -49,7 +556,8 @@ Fixed
   installed mujoco version. CI now regenerates them and fails if they are
   stale, so they stay in sync going forward. Run ``make stubs`` to update them
   (:issue:`1048`).
-- Fixed ``select_gpus`` crashing when ``CUDA_VISIBLE_DEVICES`` contains MIG UUIDs instead of numeric indices.
+- Fixed ``select_gpus`` crashing when ``CUDA_VISIBLE_DEVICES`` contains MIG
+  UUIDs instead of numeric indices.
 - Fixed pyramid-stairs terrains (``BoxPyramidStairsTerrainCfg``,
   ``BoxInvertedPyramidStairsTerrainCfg``, and ``BoxOpenStairsTerrainCfg``)
   leaving an empty, geometry-free border at difficulty 0, where the step
@@ -75,6 +583,10 @@ Fixed
   platform library not loaded`` on headless Linux hosts that don't pre-set
   ``MUJOCO_GL``. The default is now applied in ``mjlab/__init__.py`` (Linux
   only) so it takes effect before mujoco's GL backend selection runs.
+- Fixed motion tracking re-anchoring to a stale robot pose after a mid-episode
+  motion resample. ``MotionCommand._update_command`` now calls ``sim.forward()``
+  after resampling so relative body poses read the post-teleport state
+  (:issue:`1068`).
 
 Version 1.4.0 (May 26, 2026)
 ----------------------------
@@ -135,6 +647,9 @@ Added
   prefixed and scattered via ``geom_matid`` alongside the existing
   ``geom_dataid`` table. Variants without a material get ``matid = -1``.
   Contribution by @omarrayyann.
+- Added ``dr.geom_matid`` to randomize which baked material each geom uses
+  per environment, sampling uniformly from ``asset_cfg.material_names``.
+  Contribution by @bd-pmorais.
 
 Changed
 ^^^^^^^
