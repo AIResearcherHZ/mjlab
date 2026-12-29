@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from mjlab import actuator
-from mjlab.actuator import BuiltinActuatorGroup
+from mjlab.actuator import BuiltinActuatorGroup, FusedActuatorGroup
 from mjlab.actuator.actuator import TransmissionType
 from mjlab.actuator.xml_actuator import XmlActuator
 from mjlab.entity.data import EntityData
@@ -39,6 +39,7 @@ class EntityIndexing:
   cameras: tuple[mujoco.MjsCamera, ...]
   lights: tuple[mujoco.MjsLight, ...]
   materials: tuple[mujoco.MjsMaterial, ...]
+  textures: tuple[mujoco.MjsTexture, ...]
   pairs: tuple[mujoco.MjsPair, ...]
   actuators: tuple[mujoco.MjsActuator, ...] | None
 
@@ -50,6 +51,7 @@ class EntityIndexing:
   cam_ids: torch.Tensor
   light_ids: torch.Tensor
   mat_ids: torch.Tensor
+  tex_ids: torch.Tensor
   pair_ids: torch.Tensor
   ctrl_ids: torch.Tensor
   joint_ids: torch.Tensor
@@ -64,6 +66,19 @@ class EntityIndexing:
   @property
   def root_body_id(self) -> int:
     return self.bodies[0].id
+
+
+def _outer_index(
+  env_ids: torch.Tensor | slice, ids: torch.Tensor | slice
+) -> tuple[torch.Tensor | slice, torch.Tensor | slice]:
+  """Make [env_ids, ids] select the outer product when both are tensors.
+
+  Plain [tensor, tensor] indexing pairs the ids elementwise, which silently
+  writes a diagonal whenever the shapes happen to broadcast.
+  """
+  if isinstance(env_ids, torch.Tensor) and isinstance(ids, torch.Tensor):
+    return env_ids[:, None], ids
+  return env_ids, ids
 
 
 @dataclass
@@ -83,7 +98,7 @@ class EntityCfg:
 
   init_state: InitialStateCfg = field(default_factory=InitialStateCfg)
   spec_fn: Callable[[], mujoco.MjSpec] = field(
-    default_factory=lambda: (lambda: mujoco.MjSpec())
+    default_factory=lambda: lambda: mujoco.MjSpec()
   )
   articulation: EntityArticulationInfoCfg | None = None
   sort_actuators: bool = False
@@ -97,6 +112,8 @@ class EntityCfg:
   cameras: tuple[spec_cfg.CameraCfg, ...] = field(default_factory=tuple)
   textures: tuple[spec_cfg.TextureCfg, ...] = field(default_factory=tuple)
   materials: tuple[spec_cfg.MaterialCfg, ...] = field(default_factory=tuple)
+  meshes: tuple[spec_cfg.MeshCfg, ...] = field(default_factory=tuple)
+  geoms: tuple[spec_cfg.GeomCfg, ...] = field(default_factory=tuple)
   collisions: tuple[spec_cfg.CollisionCfg, ...] = field(default_factory=tuple)
 
   def build(self) -> Entity:
@@ -179,6 +196,15 @@ class Entity:
         "entry in SceneCfg.entities instead."
       )
 
+    ball_joints = [j for j in self._all_joints if j.type == mujoco.mjtJoint.mjJNT_BALL]
+    if ball_joints:
+      names = ", ".join(repr(j.name) for j in ball_joints)
+      raise ValueError(
+        f"Entity spec has ball joints ({names}), which mjlab does not support. Use "
+        "two or three hinge joints instead, or a fixed-length tendon for a linkage "
+        "rod. See https://kzakka.com/closing-the-loop/."
+      )
+
     if self._all_joints and self._all_joints[0].type == mujoco.mjtJoint.mjJNT_FREE:
       self._free_joint = self._all_joints[0]
       if not self._free_joint.name:
@@ -186,11 +212,16 @@ class Entity:
       self._non_free_joints = tuple(self._all_joints[1:])
 
   def _apply_spec_editors(self) -> None:
+    spec_cfg.warn_overlapping_geom_edits(
+      self.cfg.geoms, self.cfg.collisions, self._spec
+    )
     for cfg_list in [
       self.cfg.lights,
       self.cfg.cameras,
       self.cfg.textures,
       self.cfg.materials,
+      self.cfg.meshes,
+      self.cfg.geoms,
       self.cfg.collisions,
     ]:
       for cfg in cfg_list:
@@ -452,6 +483,10 @@ class Entity:
     return tuple(m.name.split("/")[-1] for m in self.spec.materials)
 
   @property
+  def texture_names(self) -> tuple[str, ...]:
+    return tuple(t.name.split("/")[-1] for t in self.spec.textures)
+
+  @property
   def pair_names(self) -> tuple[str, ...]:
     return tuple(p.name.split("/")[-1] for p in self.spec.pairs)
 
@@ -494,6 +529,10 @@ class Entity:
     return len(self.material_names)
 
   @property
+  def num_textures(self) -> int:
+    return len(self.texture_names)
+
+  @property
   def num_pairs(self) -> int:
     return len(self.pair_names)
 
@@ -522,29 +561,37 @@ class Entity:
       joint_subset = self.joint_names
     return resolve_matching_names(name_keys, joint_subset, preserve_order)
 
+  def _find_transmission_by_actuator_name(
+    self,
+    name_keys: str | Sequence[str],
+    transmission_type: TransmissionType,
+    target_names: Sequence[str],
+    preserve_order: bool,
+  ) -> tuple[list[int], list[str]]:
+    """Match names among the targets driven through the given transmission."""
+    # Collect actuated entities
+    actuated_names: set[str] = set()
+    for act in self._actuators:
+      if act.transmission_type == transmission_type:
+        actuated_names.update(act.target_names)
+    name_to_entity_idx = [
+      i for i, name in enumerate(target_names) if name in actuated_names
+    ]
+
+    matched, matched_names = resolve_matching_names(
+      name_keys, [target_names[i] for i in name_to_entity_idx], preserve_order
+    )
+    return [name_to_entity_idx[i] for i in matched], matched_names
+
   def find_joints_by_actuator_names(
     self,
     actuator_name_keys: str | Sequence[str],
+    preserve_order: bool = False,
   ) -> tuple[list[int], list[str]]:
-    # Collect all actuated joint names.
-    actuated_joint_names_set = set()
-    for act in self._actuators:
-      actuated_joint_names_set.update(act.target_names)
-
-    # Filter self.joint_names to only actuated joints, preserving natural order.
-    actuated_in_natural_order = [
-      name for name in self.joint_names if name in actuated_joint_names_set
-    ]
-
-    # Find joints matching the pattern within actuated joints.
-    _, matched_joint_names = self.find_joints(
-      actuator_name_keys, joint_subset=actuated_in_natural_order, preserve_order=False
+    """Find joints driven by joint transmission actuators."""
+    return self._find_transmission_by_actuator_name(
+      actuator_name_keys, TransmissionType.JOINT, self.joint_names, preserve_order
     )
-
-    # Map joint names back to entity-local indices (indices into self.joint_names).
-    name_to_entity_idx = {name: i for i, name in enumerate(self.joint_names)}
-    joint_ids = [name_to_entity_idx[name] for name in matched_joint_names]
-    return joint_ids, matched_joint_names
 
   def find_geoms(
     self,
@@ -566,6 +613,16 @@ class Entity:
       site_subset = self.site_names
     return resolve_matching_names(name_keys, site_subset, preserve_order)
 
+  def find_sites_by_actuator_names(
+    self,
+    actuator_name_keys: str | Sequence[str],
+    preserve_order: bool = False,
+  ) -> tuple[list[int], list[str]]:
+    """Find sites driven by site transmission actuators."""
+    return self._find_transmission_by_actuator_name(
+      actuator_name_keys, TransmissionType.SITE, self.site_names, preserve_order
+    )
+
   def find_tendons(
     self,
     name_keys: str | Sequence[str],
@@ -575,6 +632,16 @@ class Entity:
     if tendon_subset is None:
       tendon_subset = self.tendon_names
     return resolve_matching_names(name_keys, tendon_subset, preserve_order)
+
+  def find_tendons_by_actuator_names(
+    self,
+    actuator_name_keys: str | Sequence[str],
+    preserve_order: bool = False,
+  ) -> tuple[list[int], list[str]]:
+    """Find tendons driven by tendon transmission actuators."""
+    return self._find_transmission_by_actuator_name(
+      actuator_name_keys, TransmissionType.TENDON, self.tendon_names, preserve_order
+    )
 
   def find_cameras(
     self,
@@ -605,6 +672,16 @@ class Entity:
     if material_subset is None:
       material_subset = self.material_names
     return resolve_matching_names(name_keys, material_subset, preserve_order)
+
+  def find_textures(
+    self,
+    name_keys: str | Sequence[str],
+    texture_subset: Sequence[str] | None = None,
+    preserve_order: bool = False,
+  ) -> tuple[list[int], list[str]]:
+    if texture_subset is None:
+      texture_subset = self.texture_names
+    return resolve_matching_names(name_keys, texture_subset, preserve_order)
 
   def find_pairs(
     self,
@@ -664,10 +741,16 @@ class Entity:
     for act in self._actuators:
       act.initialize(mj_model, model, data, device)
 
-    # Vectorize built-in actuators; we'll loop through custom ones.
+    # Vectorize built-in actuators, then fuse ideal PD actuators; we'll loop
+    # through whatever custom actuators remain.
     builtin_group, custom_actuators = BuiltinActuatorGroup.process(self._actuators)
     builtin_group.initialize(nworld, device)
     self._builtin_group = builtin_group
+    fused_actuator_group, custom_actuators = FusedActuatorGroup.process(
+      custom_actuators
+    )
+    fused_actuator_group.initialize(nworld, device)
+    self._fused_actuator_group = fused_actuator_group
     self._custom_actuators = custom_actuators
 
     # Root state.
@@ -676,12 +759,11 @@ class Entity:
     # Joint state.
     if self.is_articulated:
       if self.cfg.init_state.joint_pos is None:
-        # Use keyframe joint positions.
-        key_qpos = mj_model.key("init_state").qpos
-        nq_root = 7 if not self.is_fixed_base else 0
-        default_joint_pos = torch.tensor(key_qpos[nq_root:], device=device)[
-          None
-        ].repeat(nworld, 1)
+        # Use keyframe joint positions. The scene keyframe holds every entity's qpos.
+        key_qpos = torch.tensor(
+          mj_model.key("init_state").qpos, dtype=torch.float, device=device
+        )
+        default_joint_pos = key_qpos[indexing.joint_q_adr][None].repeat(nworld, 1)
       else:
         default_joint_pos = torch.tensor(
           resolve_expr(self.cfg.init_state.joint_pos, self.joint_names, 0.0),
@@ -692,50 +774,29 @@ class Entity:
         device=device,
       )[None].repeat(nworld, 1)
 
-      # Joint limits.
-      joint_ids_list = [j.id for j in self._non_free_joints]
-      dof_limits = model.jnt_range[:, joint_ids_list]
-      default_joint_pos_limits = dof_limits.clone()
-      joint_pos_limits = default_joint_pos_limits.clone()
-
-      joint_pos_mean = (joint_pos_limits[..., 0] + joint_pos_limits[..., 1]) / 2
-      joint_pos_range = joint_pos_limits[..., 1] - joint_pos_limits[..., 0]
-
-      # Soft limits.
-      soft_limit_factor = (
-        self.cfg.articulation.soft_joint_pos_limit_factor
-        if self.cfg.articulation
-        else 1.0
-      )
-      soft_joint_pos_limits = torch.stack(
-        [
-          joint_pos_mean - 0.5 * joint_pos_range * soft_limit_factor,
-          joint_pos_mean + 0.5 * joint_pos_range * soft_limit_factor,
-        ],
-        dim=-1,
-      )
-
-      # Unlimited joints have jnt_range=[0,0] in MuJoCo, which makes all
-      # the computed limits [0,0]. Override to [-inf, inf] so downstream
-      # clamping becomes a no-op. (Can't do this before soft-limit math
-      # because inf - inf = NaN.)
-      unlimited = ~torch.tensor(
-        mj_model.jnt_limited[joint_ids_list], device=device, dtype=torch.bool
-      )
-      for limits in (joint_pos_limits, default_joint_pos_limits, soft_joint_pos_limits):
-        limits[:, unlimited, 0] = float("-inf")
-        limits[:, unlimited, 1] = float("inf")
     else:
       empty_shape = (nworld, 0)
       default_joint_pos = torch.empty(*empty_shape, dtype=torch.float, device=device)
       default_joint_vel = torch.empty(*empty_shape, dtype=torch.float, device=device)
-      default_joint_pos_limits = torch.empty(
-        *empty_shape, 2, dtype=torch.float, device=device
+
+    # Joint limits are read from the model on access, so they follow DR.
+    joint_ids_list = [j.id for j in self._non_free_joints]
+    joint_unlimited = ~torch.tensor(
+      mj_model.jnt_limited[joint_ids_list], device=device, dtype=torch.bool
+    )
+    soft_limit_factor = (
+      self.cfg.articulation.soft_joint_pos_limit_factor
+      if self.cfg.articulation
+      else 1.0
+    )
+    if self.is_articulated:
+      default_joint_pos_limits = torch.where(
+        joint_unlimited[:, None],
+        torch.tensor([-torch.inf, torch.inf], device=device),
+        model.jnt_range[:, joint_ids_list],
       )
-      joint_pos_limits = torch.empty(*empty_shape, 2, dtype=torch.float, device=device)
-      soft_joint_pos_limits = torch.empty(
-        *empty_shape, 2, dtype=torch.float, device=device
-      )
+    else:
+      default_joint_pos_limits = torch.empty(nworld, 0, 2, device=device)
 
     if self.is_actuated:
       joint_pos_target = torch.zeros(
@@ -751,6 +812,12 @@ class Entity:
       joint_pos_target = torch.empty(nworld, 0, dtype=torch.float, device=device)
       joint_vel_target = torch.empty(nworld, 0, dtype=torch.float, device=device)
       joint_effort_target = torch.empty(nworld, 0, dtype=torch.float, device=device)
+
+    # Orientation terms need a reference direction, so fall back to world -Z
+    # when gravity is zero.
+    gravity = mj_model.opt.gravity
+    gravity_norm = np.linalg.norm(gravity)
+    gravity_dir = gravity / gravity_norm if gravity_norm > 0 else (0.0, 0.0, -1.0)
 
     # Only allocate tendon targets if there are actuators using tendon transmission.
     if self.has_tendon_actuators:
@@ -796,9 +863,11 @@ class Entity:
       default_joint_pos=default_joint_pos,
       default_joint_vel=default_joint_vel,
       default_joint_pos_limits=default_joint_pos_limits,
-      joint_pos_limits=joint_pos_limits,
-      soft_joint_pos_limits=soft_joint_pos_limits,
-      gravity_vec_w=torch.tensor([0.0, 0.0, -1.0], device=device).repeat(nworld, 1),
+      joint_unlimited=joint_unlimited,
+      soft_joint_pos_limit_factor=soft_limit_factor,
+      gravity_vec_w=torch.tensor(gravity_dir, dtype=torch.float, device=device).repeat(
+        nworld, 1
+      ),
       forward_vec_b=torch.tensor([1.0, 0.0, 0.0], device=device).repeat(nworld, 1),
       is_fixed_base=self.is_fixed_base,
       is_articulated=self.is_articulated,
@@ -811,6 +880,10 @@ class Entity:
       tendon_effort_target=tendon_effort_target,
       site_effort_target=site_effort_target,
       encoder_bias=encoder_bias,
+    )
+    # Position targets zeroed by reset() and not set since.
+    self._cleared_joint_pos_target = torch.zeros_like(
+      joint_pos_target, dtype=torch.bool
     )
 
   def update(self, dt: float) -> None:
@@ -828,6 +901,7 @@ class Entity:
     and by commands that teleport the robot to a new pose mid-episode.
     """
     self._data.clear_state(env_ids)
+    self._cleared_joint_pos_target[slice(None) if env_ids is None else env_ids] = True
 
     for act in self._actuators:
       act.reset(env_ids)
@@ -841,13 +915,27 @@ class Entity:
     )
     self.reset(env_ids)
 
-  def write_data_to_sim(self) -> None:
+  def write_data_to_sim(self, env_ids: torch.Tensor | None = None) -> None:
     """Convert actuator targets into low-level controls and write them to the sim.
 
     Called before each ``sim.step()`` within the decimation loop. Builtin actuators are
     applied in a single batched operation; custom actuators are applied individually.
+
+    Pass ``env_ids`` after a reset to initialize only those environments' controls
+    and backfill their actuator histories without advancing simulation time.
+    Cleared position targets are written as the post-reset joint positions, so
+    delayed actuators hold the reset pose instead of commanding 0.
     """
-    self._apply_actuator_controls()
+    if env_ids is None or not self.is_actuated:
+      self._apply_actuator_controls(env_ids)
+      return
+    targets = self._data.joint_pos_target
+    stored = targets[env_ids]
+    targets[env_ids] = torch.where(
+      self._cleared_joint_pos_target[env_ids], self._data.joint_pos[env_ids], stored
+    )
+    self._apply_actuator_controls(env_ids)
+    targets[env_ids] = stored
 
   def write_ctrl_to_sim(
     self,
@@ -912,6 +1000,24 @@ class Entity:
         None, all environments are set.
     """
     self._data.write_root_velocity(root_velocity, env_ids)
+
+  def write_root_link_velocity_b_to_sim(
+    self,
+    root_velocity_b: torch.Tensor,
+    env_ids: torch.Tensor | slice | None = None,
+  ):
+    """Like `write_root_link_velocity_to_sim()` but the velocity is expressed
+    in the root link's body frame. Reads the orientation from qpos, so it is
+    safe to call during a reset before forward() runs.
+
+    Args:
+      root_velocity_b: Tensor of shape (N, 6) where N is the number of
+        environments. Contains linear velocity (3) at body origin and angular
+        velocity (3), both in the root link's body frame.
+      env_ids: Optional tensor or slice specifying which environments to set. If
+        None, all environments are set.
+    """
+    self._data.write_root_velocity_b(root_velocity_b, env_ids)
 
   def write_root_com_velocity_to_sim(
     self,
@@ -1004,7 +1110,9 @@ class Entity:
       env_ids = slice(None)
     if joint_ids is None:
       joint_ids = slice(None)
+    env_ids, joint_ids = _outer_index(env_ids, joint_ids)
     self._data.joint_pos_target[env_ids, joint_ids] = position
+    self._cleared_joint_pos_target[env_ids, joint_ids] = False
 
   def set_joint_velocity_target(
     self,
@@ -1023,6 +1131,7 @@ class Entity:
       env_ids = slice(None)
     if joint_ids is None:
       joint_ids = slice(None)
+    env_ids, joint_ids = _outer_index(env_ids, joint_ids)
     self._data.joint_vel_target[env_ids, joint_ids] = velocity
 
   def set_joint_effort_target(
@@ -1042,6 +1151,7 @@ class Entity:
       env_ids = slice(None)
     if joint_ids is None:
       joint_ids = slice(None)
+    env_ids, joint_ids = _outer_index(env_ids, joint_ids)
     self._data.joint_effort_target[env_ids, joint_ids] = effort
 
   def set_tendon_len_target(
@@ -1061,6 +1171,7 @@ class Entity:
       env_ids = slice(None)
     if tendon_ids is None:
       tendon_ids = slice(None)
+    env_ids, tendon_ids = _outer_index(env_ids, tendon_ids)
     self._data.tendon_len_target[env_ids, tendon_ids] = length
 
   def set_tendon_vel_target(
@@ -1080,6 +1191,7 @@ class Entity:
       env_ids = slice(None)
     if tendon_ids is None:
       tendon_ids = slice(None)
+    env_ids, tendon_ids = _outer_index(env_ids, tendon_ids)
     self._data.tendon_vel_target[env_ids, tendon_ids] = velocity
 
   def set_tendon_effort_target(
@@ -1099,6 +1211,7 @@ class Entity:
       env_ids = slice(None)
     if tendon_ids is None:
       tendon_ids = slice(None)
+    env_ids, tendon_ids = _outer_index(env_ids, tendon_ids)
     self._data.tendon_effort_target[env_ids, tendon_ids] = effort
 
   def set_site_effort_target(
@@ -1118,6 +1231,7 @@ class Entity:
       env_ids = slice(None)
     if site_ids is None:
       site_ids = slice(None)
+    env_ids, site_ids = _outer_index(env_ids, site_ids)
     self._data.site_effort_target[env_ids, site_ids] = effort
 
   def write_external_wrench_to_sim(
@@ -1185,6 +1299,7 @@ class Entity:
     cameras = tuple(self.spec.cameras)
     lights = tuple(self.spec.lights)
     materials = tuple(self.spec.materials)
+    textures = tuple(self.spec.textures)
     pairs = tuple(self.spec.pairs)
 
     body_ids = torch.tensor([b.id for b in bodies], dtype=torch.int, device=device)
@@ -1194,6 +1309,7 @@ class Entity:
     cam_ids = torch.tensor([c.id for c in cameras], dtype=torch.int, device=device)
     light_ids = torch.tensor([lt.id for lt in lights], dtype=torch.int, device=device)
     mat_ids = torch.tensor([m.id for m in materials], dtype=torch.int, device=device)
+    tex_ids = torch.tensor([t.id for t in textures], dtype=torch.int, device=device)
     pair_ids = torch.tensor([p.id for p in pairs], dtype=torch.int, device=device)
     joint_ids = torch.tensor([j.id for j in joints], dtype=torch.int, device=device)
 
@@ -1238,6 +1354,7 @@ class Entity:
       cameras=cameras,
       lights=lights,
       materials=materials,
+      textures=textures,
       pairs=pairs,
       actuators=actuators,
       body_ids=body_ids,
@@ -1247,6 +1364,7 @@ class Entity:
       cam_ids=cam_ids,
       light_ids=light_ids,
       mat_ids=mat_ids,
+      tex_ids=tex_ids,
       pair_ids=pair_ids,
       ctrl_ids=ctrl_ids,
       joint_ids=joint_ids,
@@ -1257,9 +1375,12 @@ class Entity:
       free_joint_v_adr=free_joint_v_adr,
     )
 
-  def _apply_actuator_controls(self) -> None:
-    self._builtin_group.apply_controls(self._data)
+  def _apply_actuator_controls(self, env_ids: torch.Tensor | None = None) -> None:
+    self._builtin_group.apply_controls(self._data, env_ids)
+    self._fused_actuator_group.apply_controls(self._data, env_ids)
+    rows = slice(None) if env_ids is None else env_ids
     for act in self._custom_actuators:
       command = act.get_command(self._data)
+      command.reset_env_ids = env_ids
       command = act.apply_delay(command)
-      self._data.write_ctrl(act.compute(command), act.ctrl_ids)
+      self._data.write_ctrl(act.compute(command)[rows], act.ctrl_ids, env_ids)

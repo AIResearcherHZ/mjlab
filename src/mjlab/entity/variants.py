@@ -411,7 +411,7 @@ def _detect_inertial_mode(body: mujoco.MjsBody) -> InertialMode:
   # zeros, flips the user-specified flag at compile time).
   if not math.isnan(float(body.fullinertia[0])):
     return "fullinertia"
-  if int(body.explicitinertial):
+  if body.explicitinertial:
     return "diagonal"
   return "mesh-derived"
 
@@ -1104,6 +1104,27 @@ def _qualified_slot_geom_name(entity_prefix: str, template_geom_name: str) -> st
   return f"{entity_prefix}{template_geom_name}"
 
 
+def _request_variant_hulls(
+  spec: mujoco.MjSpec,
+  variant_info: list[tuple[str, VariantMetadata]],
+) -> None:
+  """Request convex hulls for every variant's collision meshes.
+
+  MuJoCo only builds the hulls that collision reads for meshes used by a collision
+  geom, and slot geoms only use variant 0's meshes.
+  """
+  for entity_prefix, metadata in variant_info:
+    for variant_name, slot_specs in zip(
+      metadata.variant_names, metadata.variant_slot_specs, strict=True
+    ):
+      for slot, gspec in zip(metadata.slots, slot_specs, strict=True):
+        if gspec is None or slot.key.role != "collision":
+          continue
+        spec.mesh(
+          _qualified_mesh_name(entity_prefix, variant_name, gspec.mesh_name)
+        ).needhull = True
+
+
 def _populate_dependent_fields(
   m: mjwarp.Model,
   padded_model: mujoco.MjModel,
@@ -1335,6 +1356,7 @@ def build_variant_model(
     model, and per-entity world-to-variant mappings.
   """
   spec = spec.copy()
+  _request_variant_hulls(spec, variant_info)
   model = spec.compile()
   if configure_model is not None:
     configure_model(model)
@@ -1356,10 +1378,9 @@ def build_variant_model(
 
     # Resolve world-to-variant assignment. The metadata's ``assignment``
     # is either a tuple of weights (from None or dict on the cfg) or a
-    # callable. Use ``callable()`` for the dispatch since tuples are
-    # not callable.
+    # callable.
     assignment_spec = metadata.assignment
-    if callable(assignment_spec):
+    if not isinstance(assignment_spec, tuple):
       assignment = list(assignment_spec(nworld))
       if len(assignment) != nworld:
         raise ValueError(

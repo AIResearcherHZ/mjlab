@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import warnings
-from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from collections.abc import Generator, Sequence
+from typing import TYPE_CHECKING, Literal
 
 import mujoco
 import mujoco_warp as mjwarp
+import numpy as np
 import torch
 import warp as wp
 
@@ -18,11 +20,11 @@ if TYPE_CHECKING:
 
 @wp.kernel
 def _unpack_rgb_kernel(
-  packed: wp.array2d(dtype=wp.uint32),  # type: ignore[valid-type]
-  rgb: wp.array3d(dtype=wp.uint8),  # type: ignore[valid-type]
+  packed: wp.array2d(dtype=wp.uint32),  # ty: ignore[invalid-type-form]
+  rgb: wp.array3d(dtype=wp.uint8),  # ty: ignore[invalid-type-form]
 ):
   """Unpack ABGR uint32 pixels into separate R, G, B uint8 channels."""
-  world_idx, pixel_idx = wp.tid()  # type: ignore[attr-defined]
+  world_idx, pixel_idx = wp.tid()  # ty: ignore[invalid-assignment, not-iterable]
   val = packed[world_idx, pixel_idx]
   b = wp.uint8(val & wp.uint32(0xFF))
   g = wp.uint8((val >> wp.uint32(8)) & wp.uint32(0xFF))
@@ -34,6 +36,40 @@ def _unpack_rgb_kernel(
 
 # Fields that require per-pixel ray recomputation at render time.
 _RAY_FIELDS = frozenset({"cam_fovy", "cam_intrinsic"})
+
+
+# Room for robots to move away from their spawn points, in meters.
+_OPTIX_CELL_MARGIN = 20.0
+
+
+@contextlib.contextmanager
+def _optix_cell_extent(
+  mj_model: mujoco.MjModel, env_origins: torch.Tensor | None
+) -> Generator[None]:
+  """Temporarily enlarge ``stat.extent`` so each OptiX cell holds its whole world.
+
+  MuJoCo Warp gives every world a cell reaching ``4 * stat.extent`` from the origin.
+  Geoms outside it go missing or land in another world's cell, which can crash. The
+  camera clipping planes also scale with the extent, so they are scaled back.
+  """
+  mj_data = mujoco.MjData(mj_model)
+  mujoco.mj_forward(mj_model, mj_data)
+  bounded = mj_model.geom_type != mujoco.mjtGeom.mjGEOM_PLANE
+  reach = np.abs(mj_data.geom_xpos).max(axis=1) + mj_model.geom_rbound
+  half_size = float(reach[bounded].max(initial=0.0)) + _OPTIX_CELL_MARGIN
+  if env_origins is not None:
+    half_size += float(env_origins.abs().max())
+
+  stat, clip = mj_model.stat, mj_model.vis.map
+  original = (stat.extent, clip.znear, clip.zfar)
+  scale = max(1.0, half_size / (4.0 * stat.extent))
+  stat.extent *= scale
+  clip.znear /= scale
+  clip.zfar /= scale
+  try:
+    yield
+  finally:
+    stat.extent, clip.znear, clip.zfar = original
 
 
 class SensorContext:
@@ -52,8 +88,12 @@ class SensorContext:
     camera_sensors: list[CameraSensor],
     raycast_sensors: Sequence[RayCastSensor],
     device: str,
+    backend: Literal["warp", "optix"] = "warp",
+    env_origins: torch.Tensor | None = None,
   ):
     self._model = model
+    self._backend = backend
+    self._env_origins = env_origins
     self._data = data
     self.wp_device = wp.get_device(device)
 
@@ -119,6 +159,9 @@ class SensorContext:
     """Post-graph: compute raycast hit positions."""
     for sensor in self.raycast_sensors:
       sensor.postprocess_rays()
+    # Drop data cached by a pre-sense read so it reflects the new buffers.
+    for sensor in (*self.raycast_sensors, *self.camera_sensors):
+      sensor._invalidate_cache()
 
   def get_rgb(self, cam_idx: int) -> torch.Tensor:
     """Get unpacked RGB data for a camera.
@@ -312,7 +355,12 @@ class SensorContext:
       enabled_geom_groups = sorted(raycast_geom_groups)
       cam_active = [False] * ncam
 
-    with wp.ScopedDevice(self.wp_device):
+    extent = (
+      _optix_cell_extent(mj_model, self._env_origins)
+      if self._backend == "optix"
+      else contextlib.nullcontext()
+    )
+    with extent, wp.ScopedDevice(self.wp_device):
       self._ctx = mjwarp.create_render_context(
         mjm=mj_model,
         nworld=self._data.nworld,
@@ -325,6 +373,9 @@ class SensorContext:
         cam_active=cam_active,
         use_precomputed_rays=not self._disable_precomputed_rays,
         render_seg=render_seg,
+        render_skybox=True,
+        background_color=(0.0, 0.0, 0.0, 1.0),
+        backend=self._backend,
       )
 
     # Cache address arrays from the render context. An adr value of -1 means that data

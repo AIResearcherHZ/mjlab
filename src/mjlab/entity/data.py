@@ -9,7 +9,6 @@ import torch
 from mjlab.utils.lab_api.math import (
   quat_apply,
   quat_apply_inverse,
-  quat_from_matrix,
   quat_mul,
 )
 
@@ -51,8 +50,8 @@ class EntityData:
   default_joint_vel: torch.Tensor
 
   default_joint_pos_limits: torch.Tensor
-  joint_pos_limits: torch.Tensor
-  soft_joint_pos_limits: torch.Tensor
+  joint_unlimited: torch.Tensor
+  soft_joint_pos_limit_factor: float
 
   gravity_vec_w: torch.Tensor
   forward_vec_b: torch.Tensor
@@ -113,6 +112,25 @@ class EntityData:
     quat_w = self.data.qpos[env_ids, self.indexing.free_joint_q_adr[3:7]]
     ang_vel_b = quat_apply_inverse(quat_w, velocity[:, 3:])
     velocity_qvel = torch.cat([velocity[:, :3], ang_vel_b], dim=-1)
+    self.data.qvel[env_ids, self.indexing.free_joint_v_adr] = velocity_qvel
+
+  def write_root_velocity_b(
+    self, velocity_b: torch.Tensor, env_ids: torch.Tensor | slice | None = None
+  ) -> None:
+    """Write the root link velocity given in the root link's body frame.
+
+    The orientation is read from qpos, so this is safe to call during a reset
+    before forward() has refreshed derived kinematics.
+    """
+    if self.is_fixed_base:
+      raise ValueError("Cannot write root velocity for fixed-base entity.")
+    assert velocity_b.shape[-1] == self.ROOT_VEL_DIM
+
+    env_ids = self._resolve_env_ids(env_ids)
+    quat_w = self.data.qpos[env_ids, self.indexing.free_joint_q_adr[3:7]]
+    lin_vel_w = quat_apply(quat_w, velocity_b[:, :3])
+    # Free joint qvel holds world-frame linear and body-frame angular velocity.
+    velocity_qvel = torch.cat([lin_vel_w, velocity_b[:, 3:]], dim=-1)
     self.data.qvel[env_ids, self.indexing.free_joint_v_adr] = velocity_qvel
 
   def write_root_com_velocity(
@@ -209,9 +227,11 @@ class EntityData:
       raise ValueError("Cannot write mocap pose for non-mocap entity.")
     assert pose.shape[-1] == self.ROOT_POSE_DIM
 
-    env_ids = self._resolve_env_ids(env_ids)
-    self.data.mocap_pos[env_ids, self.indexing.mocap_id] = pose[:, 0:3].unsqueeze(1)
-    self.data.mocap_quat[env_ids, self.indexing.mocap_id] = pose[:, 3:7].unsqueeze(1)
+    # Bypass _resolve_env_ids since mocap is always a single body.
+    if env_ids is None:
+      env_ids = slice(None)
+    self.data.mocap_pos[env_ids, self.indexing.mocap_id] = pose[:, 0:3]
+    self.data.mocap_quat[env_ids, self.indexing.mocap_id] = pose[:, 3:7]
 
   def clear_state(self, env_ids: torch.Tensor | slice | None = None) -> None:
     if self.is_actuated:
@@ -326,8 +346,7 @@ class EntityData:
   def geom_pose_w(self) -> torch.Tensor:
     """Geom pose in world frame. Shape (num_envs, num_geoms, 7)."""
     pos_w = self.data.geom_xpos[:, self.indexing.geom_ids]
-    xmat = self.data.geom_xmat[:, self.indexing.geom_ids]
-    quat_w = quat_from_matrix(xmat)
+    quat_w = self.data.geom_xquat[:, self.indexing.geom_ids]
     return torch.cat([pos_w, quat_w], dim=-1)
 
   @property
@@ -345,8 +364,7 @@ class EntityData:
   def site_pose_w(self) -> torch.Tensor:
     """Site pose in world frame. Shape (num_envs, num_sites, 7)."""
     pos_w = self.data.site_xpos[:, self.indexing.site_ids]
-    mat_w = self.data.site_xmat[:, self.indexing.site_ids]
-    quat_w = quat_from_matrix(mat_w)
+    quat_w = self.data.site_xquat[:, self.indexing.site_ids]
     return torch.cat([pos_w, quat_w], dim=-1)
 
   @property
@@ -379,6 +397,36 @@ class EntityData:
   def joint_acc(self) -> torch.Tensor:
     """Joint accelerations. Shape (num_envs, nv)."""
     return self.data.qacc[:, self.indexing.joint_v_adr]
+
+  @property
+  def joint_pos_limits(self) -> torch.Tensor:
+    """Joint position limits, read from the model so they follow domain
+    randomization. Unlimited joints are [-inf, inf]. Shape (num_envs, num_joints, 2).
+    """
+    return self._unlimited_to_inf(self._jnt_range)
+
+  @property
+  def soft_joint_pos_limits(self) -> torch.Tensor:
+    """Joint position limits scaled about their midpoint by the soft limit factor.
+    Shape (num_envs, num_joints, 2)."""
+    limits = self._jnt_range
+    mean = limits.mean(dim=-1, keepdim=True)
+    soft = mean + (limits - mean) * self.soft_joint_pos_limit_factor
+    return self._unlimited_to_inf(soft)
+
+  @property
+  def _jnt_range(self) -> torch.Tensor:
+    # A model without joints has an empty jnt_range that Warp can't convert.
+    if not self.is_articulated:
+      return self.default_joint_pos_limits
+    return self.model.jnt_range[:, self.indexing.joint_ids]
+
+  def _unlimited_to_inf(self, limits: torch.Tensor) -> torch.Tensor:
+    # Unlimited joints have jnt_range [0, 0] in MuJoCo; widen them so clamps are
+    # no-ops.
+    lower = limits[..., 0].masked_fill(self.joint_unlimited, -torch.inf)
+    upper = limits[..., 1].masked_fill(self.joint_unlimited, torch.inf)
+    return torch.stack((lower, upper), dim=-1)
 
   # Tendon properties
 
@@ -447,7 +495,7 @@ class EntityData:
   @property
   def root_link_pos_w(self) -> torch.Tensor:
     """Root link position in world frame. Shape (num_envs, 3)."""
-    return self.root_link_pose_w[:, 0:3]
+    return self.data.xpos[:, self.indexing.root_body_id].clone()
 
   @property
   def root_link_quat_w(self) -> torch.Tensor:
@@ -467,7 +515,7 @@ class EntityData:
   @property
   def root_com_pos_w(self) -> torch.Tensor:
     """Root COM position in world frame. Shape (num_envs, 3)."""
-    return self.root_com_pose_w[:, 0:3]
+    return self.data.xipos[:, self.indexing.root_body_id].clone()
 
   @property
   def root_com_quat_w(self) -> torch.Tensor:
@@ -488,7 +536,7 @@ class EntityData:
   @property
   def body_link_pos_w(self) -> torch.Tensor:
     """Body link positions in world frame. Shape (num_envs, num_bodies, 3)."""
-    return self.body_link_pose_w[..., 0:3]
+    return self.data.xpos[:, self.indexing.body_ids]
 
   @property
   def body_link_quat_w(self) -> torch.Tensor:
@@ -508,7 +556,7 @@ class EntityData:
   @property
   def body_com_pos_w(self) -> torch.Tensor:
     """Body COM positions in world frame. Shape (num_envs, num_bodies, 3)."""
-    return self.body_com_pose_w[..., 0:3]
+    return self.data.xipos[:, self.indexing.body_ids]
 
   @property
   def body_com_quat_w(self) -> torch.Tensor:
@@ -539,7 +587,7 @@ class EntityData:
   @property
   def geom_pos_w(self) -> torch.Tensor:
     """Geom positions in world frame. Shape (num_envs, num_geoms, 3)."""
-    return self.geom_pose_w[..., 0:3]
+    return self.data.geom_xpos[:, self.indexing.geom_ids]
 
   @property
   def geom_quat_w(self) -> torch.Tensor:
@@ -560,7 +608,7 @@ class EntityData:
   @property
   def site_pos_w(self) -> torch.Tensor:
     """Site positions in world frame. Shape (num_envs, num_sites, 3)."""
-    return self.site_pose_w[..., 0:3]
+    return self.data.site_xpos[:, self.indexing.site_ids]
 
   @property
   def site_quat_w(self) -> torch.Tensor:

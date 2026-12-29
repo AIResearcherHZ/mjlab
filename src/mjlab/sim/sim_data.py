@@ -15,11 +15,12 @@ T = TypeVar("T")
 class TorchArray:
   """Warp array that behaves like a torch.Tensor with shared memory."""
 
-  def __init__(self, wp_array: wp.array, nworld: int | None = None) -> None:
+  def __init__(self, wp_array: wp.array[Any, Any], nworld: int | None = None) -> None:
     """Initialize the tensor proxy with a Warp array."""
     self._wp_array = wp_array
     # Workaround for Warp bug: wp.to_torch fails on empty CPU arrays.
-    if wp_array.device.is_cpu and wp_array.size == 0:  # type: ignore[union-attr]
+    assert wp_array.device is not None
+    if wp_array.device.is_cpu and wp_array.size == 0:
       self._tensor = torch.zeros(
         wp_array.shape, dtype=wp.dtype_to_torch(wp_array.dtype)
       )
@@ -30,13 +31,13 @@ class TorchArray:
       nworld is not None
       and nworld > 1
       and len(self._tensor.shape) > 0
-      and self._tensor.stride(0) == 0
       and self._tensor.shape[0] == 1
+      and (self._tensor.stride(0) == 0 or getattr(wp_array, "_is_batched", False))
     ):
       new_shape = (nworld,) + self._tensor.shape[1:]
       self._tensor = self._tensor.expand(new_shape)
 
-    self._is_cuda = not self._wp_array.device.is_cpu  # type: ignore
+    self._is_cuda = not wp_array.device.is_cpu
     self._torch_stream = self._setup_stream()
 
   def _setup_stream(self) -> Optional[torch.cuda.Stream]:
@@ -53,7 +54,7 @@ class TorchArray:
       return torch.cuda.current_stream(self._tensor.device)
 
   @property
-  def wp_array(self) -> wp.array:
+  def wp_array(self) -> wp.array[Any, Any]:
     return self._wp_array
 
   def __repr__(self) -> str:

@@ -9,9 +9,12 @@ import torch
 from conftest import get_test_device, load_fixture_xml
 
 from mjlab.actuator import BuiltinPositionActuatorCfg, XmlActuatorCfg
+from mjlab.actuator.actuator import TransmissionType
+from mjlab.actuator.builtin_actuator import BuiltinMotorActuatorCfg
 from mjlab.entity import Entity, EntityArticulationInfoCfg, EntityCfg
 from mjlab.scene import Scene, SceneCfg
 from mjlab.sim.sim import Simulation, SimulationCfg
+from mjlab.utils.spec_config import CollisionCfg, GeomCfg
 
 FIXED_BASE_XML = """
 <mujoco>
@@ -81,28 +84,64 @@ ACTUATOR_ORDER_TEST_XML = """
 </mujoco>
 """
 
+# Joints, tendons, and sites a-d, where a has no actuator.
 UNDERACTUATED_XML = """
 <mujoco>
   <worldbody>
-    <body name="base" pos="0 0 0">
-      <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
-      <geom type="box" size="0.1 0.1 0.1" rgba="0.5 0.5 0.5 1"/>
-      <joint name="joint_a" axis="1 0 0" range="-1 1"/>
+    <body name="base">
+      <joint name="joint_a" axis="1 0 0"/>
+      <geom size="0.1"/>
+      <site name="site_a"/>
+      <site name="site_b"/>
+      <site name="site_c"/>
+      <site name="site_d"/>
       <body name="link1" pos="0.2 0 0">
-        <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
-        <geom type="box" size="0.1 0.1 0.1" rgba="0.5 0.5 0.5 1"/>
-        <joint name="joint_b" axis="0 1 0" range="-1 1"/>
+        <joint name="joint_b" axis="0 1 0"/>
+        <geom size="0.1"/>
         <body name="link2" pos="0.2 0 0">
-          <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
-          <geom type="box" size="0.1 0.1 0.1" rgba="0.5 0.5 0.5 1"/>
-          <joint name="joint_c" axis="0 0 1" range="-1 1"/>
+          <joint name="joint_c" axis="0 0 1"/>
+          <geom size="0.1"/>
+          <body name="link3" pos="0.2 0 0">
+            <joint name="joint_d" axis="1 0 0"/>
+            <geom size="0.1"/>
+          </body>
         </body>
       </body>
     </body>
   </worldbody>
+  <tendon>
+    <fixed name="tendon_a"><joint joint="joint_a" coef="1"/></fixed>
+    <fixed name="tendon_b"><joint joint="joint_b" coef="1"/></fixed>
+    <fixed name="tendon_c"><joint joint="joint_c" coef="1"/></fixed>
+    <fixed name="tendon_d"><joint joint="joint_d" coef="1"/></fixed>
+  </tendon>
   <actuator>
-    <position name="act_c" joint="joint_c" kp="10"/>
+    <motor name="joint_act_d" joint="joint_d"/>
+    <motor name="joint_act_c" joint="joint_c"/>
+    <motor name="joint_act_b" joint="joint_b"/>
+    <motor name="tendon_act_d" tendon="tendon_d"/>
+    <motor name="tendon_act_c" tendon="tendon_c"/>
+    <motor name="tendon_act_b" tendon="tendon_b"/>
+    <motor name="site_act_d" site="site_d" gear="0 0 1 0 0 0"/>
+    <motor name="site_act_c" site="site_c" gear="0 0 1 0 0 0"/>
+    <motor name="site_act_b" site="site_b" gear="0 0 1 0 0 0"/>
   </actuator>
+</mujoco>
+"""
+
+# One joint, tendon, and site, all with the same name.
+SHARED_NAME_XML = """
+<mujoco>
+  <worldbody>
+    <body name="base">
+      <joint name="shared"/>
+      <geom size="0.1"/>
+      <site name="shared"/>
+    </body>
+  </worldbody>
+  <tendon>
+    <fixed name="shared"><joint joint="shared" coef="1"/></fixed>
+  </tendon>
 </mujoco>
 """
 
@@ -261,6 +300,50 @@ def test_multiple_freejoints_raises():
   """
   cfg = EntityCfg(spec_fn=lambda: mujoco.MjSpec.from_string(xml))
   with pytest.raises(ValueError, match="2 freejoints"):
+    Entity(cfg)
+
+
+def test_ball_joint_raises():
+  xml = """
+  <mujoco>
+    <worldbody>
+      <body>
+        <joint name="shoulder" type="ball"/>
+        <geom size="0.1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  """
+  cfg = EntityCfg(spec_fn=lambda: mujoco.MjSpec.from_string(xml))
+  with pytest.raises(ValueError, match="ball joints.*'shoulder'"):
+    Entity(cfg)
+
+
+def test_geom_editor_applied():
+  """Test that geom editors are applied during entity init."""
+  cfg = EntityCfg(
+    spec_fn=lambda: mujoco.MjSpec.from_string(FIXED_BASE_ARTICULATED_XML),
+    geoms=(GeomCfg(geom_names_expr=("link.*_geom",), group=3),),
+  )
+  entity = Entity(cfg)
+
+  assert entity.spec.geom("link1_geom").group == 3
+  assert entity.spec.geom("link2_geom").group == 3
+  assert entity.spec.geom("base_geom").group == 0
+
+
+def test_geom_collision_overlap_warns():
+  """A GeomCfg collision patch clobbered by a CollisionCfg triggers a warning."""
+  cfg = EntityCfg(
+    spec_fn=lambda: mujoco.MjSpec.from_string(FIXED_BASE_ARTICULATED_XML),
+    geoms=(GeomCfg(geom_names_expr=("link1_geom",), condim=6),),
+    collisions=(
+      CollisionCfg(
+        geom_names_expr=("link.*_geom",), contype=1, conaffinity=1, condim=3, priority=0
+      ),
+    ),
+  )
+  with pytest.warns(UserWarning, match="link1_geom.condim"):
     Entity(cfg)
 
 
@@ -474,7 +557,7 @@ def test_fixed_base_mocap_runtime_pose_change(device):
     init_state=EntityCfg.InitialStateCfg((1.0, 2.0, 3.0), (1.0, 0.0, 0.0, 0.0)),
   )
   entity = Entity(cfg)
-  entity, sim = initialize_entity_with_sim(entity, device)
+  entity, sim = initialize_entity_with_sim(entity, device, num_envs=4)
 
   assert entity.indexing.mocap_id is not None
   assert entity.is_mocap is True
@@ -483,8 +566,9 @@ def test_fixed_base_mocap_runtime_pose_change(device):
   new_pose = torch.tensor([
     5.0, 6.0, 7.0,
     1.0, 0.0, 0.0, 0.0,
-  ], device=device).unsqueeze(0)
+  ], device=device).repeat(4, 1)
   # fmt: on
+  new_pose[:, 0] = torch.arange(4, device=device)
   entity.write_mocap_pose_to_sim(new_pose)
 
   sim.forward()
@@ -566,27 +650,94 @@ def test_ctrl_ids_follow_natural_joint_order(device):
   assert ctrl_ids == expected_ctrl_ids
 
 
-def test_find_joints_by_actuator_names_returns_entity_local_indices():
-  """Test that find_joints_by_actuator_names returns entity-local indices."""
+@pytest.fixture(scope="module")
+def underactuated_robot():
+  """Entity with actuators declared in reverse natural order (d, c, b)."""
   robot_cfg = EntityCfg(
     spec_fn=lambda: mujoco.MjSpec.from_string(UNDERACTUATED_XML),
     articulation=EntityArticulationInfoCfg(
-      actuators=(XmlActuatorCfg(target_names_expr=(".*",)),)
+      actuators=tuple(
+        XmlActuatorCfg(
+          target_names_expr=(f"{transmission.value}_{suffix}",),
+          transmission_type=transmission,
+        )
+        for transmission in TransmissionType
+        for suffix in "dcb"
+      )
     ),
   )
+  robot = Entity(robot_cfg)
+  robot.compile()
+  return robot
 
+
+def find_by_actuator_names(robot, transmission, *args, **kwargs):
+  """Call the find_*_by_actuator_names method of the given transmission type."""
+  find = getattr(robot, f"find_{transmission.value}s_by_actuator_names")
+  return find(*args, **kwargs)
+
+
+@pytest.mark.parametrize("transmission", TransmissionType)
+def test_find_by_actuator_names_returns_entity_local_indices(
+  underactuated_robot, transmission
+):
+  """Indices refer to all entity targets, not to the actuated subset."""
+  ids, names = find_by_actuator_names(underactuated_robot, transmission, ".*")
+
+  # Entity-local [1, 2, 3], not subset-local [0, 1, 2].
+  prefix = transmission.value
+  assert names == [f"{prefix}_b", f"{prefix}_c", f"{prefix}_d"]
+  assert ids == [1, 2, 3]
+
+
+@pytest.mark.parametrize("transmission", TransmissionType)
+@pytest.mark.parametrize(
+  "preserve_order,expected_ids,expected_suffixes",
+  [
+    (False, [1, 2, 3], "bcd"),
+    (True, [2, 1, 3], "cbd"),
+  ],
+)
+def test_find_by_actuator_names_order(
+  underactuated_robot, transmission, preserve_order, expected_ids, expected_suffixes
+):
+  """Order is natural by default and follows the patterns with preserve_order."""
+  prefix = transmission.value
+  ids, names = find_by_actuator_names(
+    underactuated_robot,
+    transmission,
+    (f"{prefix}_c", f"{prefix}_[bd]"),
+    preserve_order=preserve_order,
+  )
+
+  assert names == [f"{prefix}_{suffix}" for suffix in expected_suffixes]
+  assert ids == expected_ids
+
+
+@pytest.mark.filterwarnings("ignore:Actuator config matched")
+@pytest.mark.parametrize("driven", TransmissionType)
+def test_find_by_actuator_names_ignores_other_transmission_types(driven):
+  """A name shared across namespaces matches only where it is driven."""
+  robot_cfg = EntityCfg(
+    spec_fn=lambda: mujoco.MjSpec.from_string(SHARED_NAME_XML),
+    articulation=EntityArticulationInfoCfg(
+      actuators=(
+        BuiltinMotorActuatorCfg(
+          target_names_expr=("shared",),
+          transmission_type=driven,
+          effort_limit=1.0,
+        ),
+      )
+    ),
+  )
   robot = Entity(robot_cfg)
   robot.compile()
 
-  # Natural joint order: joint_a (0), joint_b (1), joint_c (2).
-  assert list(robot.joint_names) == ["joint_a", "joint_b", "joint_c"]
+  assert find_by_actuator_names(robot, driven, "shared") == ([0], ["shared"])
 
-  # Only joint_c has an actuator.
-  joint_ids, joint_names = robot.find_joints_by_actuator_names(".*")
-
-  # Should return entity-local index [2], not subset-local [0].
-  assert joint_names == ["joint_c"]
-  assert joint_ids == [2]  # Index of joint_c in self.joint_names.
+  for other in set(TransmissionType) - {driven}:
+    with pytest.raises(ValueError, match="Not all regular expressions are matched"):
+      find_by_actuator_names(robot, other, "shared")
 
 
 @dataclass
@@ -720,6 +871,36 @@ def test_joint_pos_none_fixed_base_uses_keyframe():
   assert model.key(0).qpos[0] == 0.5
 
 
+@pytest.mark.parametrize(
+  "keyframe_xml",
+  [XML_WITH_KEYFRAME, XML_FIXED_BASE_WITH_KEYFRAME],
+  ids=["floating", "fixed"],
+)
+def test_joint_pos_none_reads_own_slots_of_scene_keyframe(device, keyframe_xml):
+  """joint_pos=None reads this entity's slots of the scene keyframe as float32."""
+  scene_cfg = SceneCfg(
+    num_envs=2,
+    entities={
+      "box": EntityCfg(spec_fn=lambda: mujoco.MjSpec.from_string(FLOATING_BASE_XML)),
+      "robot": EntityCfg(
+        init_state=EntityCfg.InitialStateCfg(joint_pos=None),
+        spec_fn=lambda: mujoco.MjSpec.from_string(keyframe_xml),
+      ),
+    },
+  )
+  scene = Scene(scene_cfg, device)
+  model = scene.compile()
+  sim = Simulation(num_envs=2, cfg=SimulationCfg(), model=model, device=device)
+  scene.initialize(sim.mj_model, sim.model, sim.data)
+  robot = scene["robot"]
+
+  default_joint_pos = robot.data.default_joint_pos
+  assert default_joint_pos.dtype == torch.float32
+  assert default_joint_pos.tolist() == [[0.5], [0.5]]
+  robot.write_joint_state_to_sim(default_joint_pos, robot.data.default_joint_vel)
+  assert robot.data.joint_pos.tolist() == [[0.5], [0.5]]
+
+
 XML_WITH_SITES_AND_TENDONS = """
 <mujoco>
   <worldbody>
@@ -749,9 +930,6 @@ XML_WITH_SITES_AND_TENDONS = """
 
 def test_tendon_and_site_targets_only_allocated_when_needed(device):
   """Test that tendon/site targets are only allocated when actuators use them."""
-  from mjlab.actuator import BuiltinMotorActuatorCfg
-  from mjlab.actuator.actuator import TransmissionType
-
   # Entity with sites and tendons but NO site/tendon actuators.
   # Should allocate empty tensors for site and tendon targets.
   cfg = EntityCfg(
@@ -789,8 +967,6 @@ def test_tendon_and_site_targets_only_allocated_when_needed(device):
 
 def test_add_actuators_wrong_namespace_error_includes_hint():
   """Error message includes namespace hint when name exists in another namespace."""
-  from mjlab.actuator.actuator import TransmissionType
-
   cfg = EntityCfg(
     spec_fn=lambda: mujoco.MjSpec.from_string(XML_WITH_SITES_AND_TENDONS),
     articulation=EntityArticulationInfoCfg(
@@ -825,3 +1001,17 @@ def test_wildcard_warns_about_unactuated_namespaces():
   )
   with pytest.warns(match="also match.*tendon"):
     Entity(cfg)
+
+
+def test_set_joint_position_target_outer_product(device):
+  """Tensor env_ids + tensor joint_ids select the outer product, not a diagonal."""
+  entity = create_fixed_articulated_entity()
+  entity, _ = initialize_entity_with_sim(entity, device, num_envs=2)
+
+  targets = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=device)
+  entity.set_joint_position_target(
+    targets,
+    joint_ids=torch.tensor([0, 1], device=device),
+    env_ids=torch.tensor([0, 1], device=device),
+  )
+  assert torch.equal(entity.data.joint_pos_target, targets)

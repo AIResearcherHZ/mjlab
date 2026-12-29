@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import gc
+import warnings
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, cast
@@ -11,10 +13,10 @@ import torch
 import warp as wp
 
 from mjlab.entity.variants import VARIANT_DEPENDENT_FIELDS, build_variant_model
-from mjlab.managers.event_manager import RecomputeLevel
 from mjlab.sim.randomization import expand_model_fields
 from mjlab.sim.sim_data import TorchArray, WarpBridge
 from mjlab.utils.nan_guard import NanGuard, NanGuardCfg
+from mjlab.utils.spec import compile_spec
 
 if TYPE_CHECKING:
   from mjlab.entity.variants import VariantMetadata
@@ -66,6 +68,17 @@ _SOLVER_MAP = {
   "newton": mujoco.mjtSolver.mjSOL_NEWTON,
   "cg": mujoco.mjtSolver.mjSOL_CG,
   "pgs": mujoco.mjtSolver.mjSOL_PGS,
+}
+_BROADPHASE_MAP = {
+  "nxn": mjwarp.BroadphaseType.NXN,
+  "sap_tile": mjwarp.BroadphaseType.SAP_TILE,
+  "sap_segmented": mjwarp.BroadphaseType.SAP_SEGMENTED,
+}
+_BROADPHASE_FILTER_MAP = {
+  "plane": mjwarp.BroadphaseFilter.PLANE,
+  "sphere": mjwarp.BroadphaseFilter.SPHERE,
+  "aabb": mjwarp.BroadphaseFilter.AABB,
+  "obb": mjwarp.BroadphaseFilter.OBB,
 }
 
 # Maps short flag names to MuJoCo enum values.
@@ -140,6 +153,20 @@ class MujocoCfg:
       model.opt.enableflags |= _ENABLE_FLAG_MAP[flag]
 
 
+def _make_template_data(model: mujoco.MjModel) -> mujoco.MjData:
+  """Run forward kinematics on the template pose, without contacts.
+
+  The template pose is not an environment state. Entities sit at their spec poses and
+  can penetrate the terrain, and those contacts would count against nconmax and njmax.
+  """
+  data = mujoco.MjData(model)
+  disableflags = model.opt.disableflags
+  model.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_CONTACT
+  mujoco.mj_forward(model, data)
+  model.opt.disableflags = disableflags
+  return data
+
+
 @dataclass(kw_only=True)
 class SimulationCfg:
   nconmax: int | None = None
@@ -152,10 +179,55 @@ class SimulationCfg:
 
   Constraint arrays are batched by world: no world may have more than njmax
   constraints. If None, a heuristic value is used."""
-  ls_parallel: bool = True  # Boosts perf quite noticeably.
+  nccdmax: int | None = None
+  """Number of convex collision detection (CCD) contacts to allocate per world.
+
+  Each CCD contact reserves scratch memory for the EPA and multi-contact solvers.
+  Must not exceed nconmax. If None, it equals nconmax."""
   contact_sensor_maxmatch: int = 64
+  broadphase: Literal["nxn", "sap_tile", "sap_segmented"] | None = None
+  """Broadphase collision algorithm. If None, use the MuJoCo Warp default."""
+  broadphase_filter: tuple[Literal["plane", "sphere", "aabb", "obb"], ...] | None = None
+  """Bounding-volume filters applied during broadphase collision checking.
+
+  If None, use the MuJoCo Warp default."""
+  graph_conditional: bool | None = None
+  """Use CUDA graph conditional nodes, which let the solver exit early once all
+  worlds converge. Requires CUDA 12.4 or newer.
+
+  If None, use the MuJoCo Warp default."""
+  render_backend: Literal["warp", "optix"] = "warp"
+  """Ray-casting backend for cameras and raycast sensors.
+
+  ``"optix"`` uses OptiX hardware ray tracing and needs the ``warp-optix`` package
+  (``mujoco-warp[optix]``, Python 3.12) and an OptiX-capable GPU. If it is unavailable
+  MuJoCo Warp warns and falls back to ``"warp"``. OptiX launches cannot be captured in
+  CUDA graphs, so the sense step runs without one."""
+  ls_parallel: bool | None = None
+  """Deprecated and ignored. Parallel linesearch was removed in MuJoCo Warp 3.10."""
   mujoco: MujocoCfg = field(default_factory=MujocoCfg)
   nan_guard: NanGuardCfg = field(default_factory=NanGuardCfg)
+
+  def __post_init__(self) -> None:
+    if self.ls_parallel is not None:
+      warnings.warn(
+        "SimulationCfg.ls_parallel is deprecated and ignored; parallel "
+        "linesearch was removed in MuJoCo Warp 3.10.",
+        DeprecationWarning,
+        stacklevel=2,
+      )
+
+  def apply_wp_opt(self, wp_opt: mjwarp.Option) -> None:
+    """Apply MuJoCo Warp-only settings to a warp Option (post ``put_model``)."""
+    wp_opt.contact_sensor_maxmatch = self.contact_sensor_maxmatch
+    if self.broadphase is not None:
+      wp_opt.broadphase = _BROADPHASE_MAP[self.broadphase]
+    if self.broadphase_filter is not None:
+      wp_opt.broadphase_filter = mjwarp.BroadphaseFilter(0)
+      for name in self.broadphase_filter:
+        wp_opt.broadphase_filter |= _BROADPHASE_FILTER_MAP[name]
+    if self.graph_conditional is not None:
+      wp_opt.graph_conditional = self.graph_conditional
 
 
 class Simulation:
@@ -163,11 +235,11 @@ class Simulation:
 
   CUDA Graph Capture
   ------------------
-  On CUDA devices with memory pools enabled, the simulation captures CUDA graphs
-  for ``step()``, ``forward()``, and ``reset()`` operations. Graph capture records
-  a sequence of GPU kernels and their memory addresses, then replays the entire
-  sequence with a single kernel launch, eliminating CPU overhead from repeated
-  kernel dispatches.
+  On CPU, and on CUDA devices with memory pools enabled, the simulation captures
+  graphs for ``step()``, ``forward()``, and ``reset()`` operations. Graph capture
+  records a sequence of kernels and their memory addresses, then replays the entire
+  sequence with a single launch, eliminating Python overhead from repeated kernel
+  dispatches. On CPU this makes stepping several times faster.
 
   **Important:** A captured graph holds pointers to the GPU arrays that existed
   at capture time. If those arrays are later replaced (e.g., via
@@ -211,7 +283,7 @@ class Simulation:
     if spec is not None and variant_info:
       self._init_with_variants(spec, variant_info)
     elif spec is not None:
-      compiled = spec.compile()
+      compiled = compile_spec(spec)
       cfg.mujoco.apply(compiled)
       self._init_with_model(compiled)
     elif model is not None:
@@ -223,13 +295,11 @@ class Simulation:
   def _init_with_model(self, model: mujoco.MjModel) -> None:
     """Standard path: build warp model from compiled MjModel."""
     self._mj_model = model
-    self._mj_data = mujoco.MjData(model)
-    mujoco.mj_forward(self._mj_model, self._mj_data)
+    self._mj_data = _make_template_data(model)
 
     with wp.ScopedDevice(self.wp_device):
       self._wp_model = mjwarp.put_model(self._mj_model)
-      self._wp_model.opt.ls_parallel = self.cfg.ls_parallel
-      self._wp_model.opt.contact_sensor_maxmatch = self.cfg.contact_sensor_maxmatch
+      self.cfg.apply_wp_opt(self._wp_model.opt)
       self._finish_init()
 
   def _init_with_variants(
@@ -253,12 +323,10 @@ class Simulation:
         configure_model=self.cfg.mujoco.apply,
       )
       self._mj_model = result.mj_model
-      self._mj_data = mujoco.MjData(self._mj_model)
-      mujoco.mj_forward(self._mj_model, self._mj_data)
+      self._mj_data = _make_template_data(self._mj_model)
 
       self._wp_model = result.wp_model
-      self._wp_model.opt.ls_parallel = self.cfg.ls_parallel
-      self._wp_model.opt.contact_sensor_maxmatch = self.cfg.contact_sensor_maxmatch
+      self.cfg.apply_wp_opt(self._wp_model.opt)
 
       # Snapshot variant-dependent fields as per-world defaults so
       # DR scale/add operations use each variant's base values.
@@ -293,6 +361,7 @@ class Simulation:
       self._mj_data,
       nworld=self.num_envs,
       nconmax=self.cfg.nconmax,
+      nccdmax=self.cfg.nccdmax,
       njmax=self.cfg.njmax,
     )
 
@@ -302,8 +371,9 @@ class Simulation:
     self._model_bridge = WarpBridge(self._wp_model, nworld=self.num_envs)
     self._data_bridge = WarpBridge(self._wp_data)
     self._sensor_context: SensorContext | None = None
+    self._data_listeners: list[Callable[[], None]] = []
 
-    self.use_cuda_graph = self._should_use_cuda_graph()
+    self.use_cuda_graph = self._can_capture_graphs()
     self.create_graph()
 
     self.nan_guard = NanGuard(self.cfg.nan_guard, self.num_envs, self._mj_model)
@@ -320,7 +390,7 @@ class Simulation:
     - ``__init__()`` during simulation initialization
     - ``expand_model_fields()`` after replacing model arrays
 
-    On CPU devices or when memory pools are disabled, this is a no-op.
+    On CUDA devices without memory pools, this is a no-op.
     """
     self.step_graph = None
     self.forward_graph = None
@@ -337,7 +407,11 @@ class Simulation:
         with wp.ScopedCapture() as capture:
           mjwarp.reset_data(self.wp_model, self.wp_data, reset=self._reset_mask_wp)
         self.reset_graph = capture.graph
-        if self._sensor_context is not None:
+        # OptiX launches cannot be captured in a CUDA graph.
+        if (
+          self._sensor_context is not None
+          and self._sensor_context.render_context.backend != "optix"
+        ):
           with wp.ScopedCapture() as capture:
             self._sense_kernel()
           self.sense_graph = capture.graph
@@ -433,18 +507,14 @@ class Simulation:
       ).clone()
     return self._default_model_fields[field]
 
-  def recompute_constants(self, level: RecomputeLevel) -> None:
+  def recompute_constants(self, groups: mjwarp.SetConstGroup) -> None:
     """Recompute derived model constants after domain randomization.
 
     Args:
-      level: Which constants to recompute. ``set_const`` is the most
-        expensive (covers body_mass changes), ``set_const_0`` covers
-        qpos0/body_inertia/dof_armature changes, and ``set_const_fixed``
-        is the cheapest (covers body_gravcomp changes).
+      groups: mujoco_warp.SetConstGroup flags selecting what to recompute.
     """
-    fn = getattr(mjwarp, level.name)
     with wp.ScopedDevice(self.wp_device):
-      fn(self._wp_model, self._wp_data)
+      mjwarp.set_const(self._wp_model, self._wp_data, groups=groups)
 
   def forward(self) -> None:
     with wp.ScopedDevice(self.wp_device):
@@ -452,6 +522,7 @@ class Simulation:
         wp.capture_launch(self.forward_graph)
       else:
         mjwarp.forward(self.wp_model, self.wp_data)
+    self._notify_data_changed()
 
   def step(self) -> None:
     with wp.ScopedDevice(self.wp_device):
@@ -460,6 +531,7 @@ class Simulation:
           wp.capture_launch(self.step_graph)
         else:
           mjwarp.step(self.wp_model, self.wp_data)
+    self._notify_data_changed()
 
   def reset(self, env_ids: torch.Tensor | None = None) -> None:
     with wp.ScopedDevice(self.wp_device):
@@ -473,6 +545,11 @@ class Simulation:
         wp.capture_launch(self.reset_graph)
       else:
         mjwarp.reset_data(self.wp_model, self.wp_data, reset=self._reset_mask_wp)
+    self._notify_data_changed()
+
+  def add_data_listener(self, fn: Callable[[], None]) -> None:
+    """Call ``fn`` whenever ``step()``, ``forward()`` or ``reset()`` changes data."""
+    self._data_listeners.append(fn)
 
   def set_sensor_context(self, ctx: SensorContext) -> None:
     """Wire a SensorContext for camera/raycast sensing.
@@ -506,6 +583,10 @@ class Simulation:
 
   # Private methods.
 
+  def _notify_data_changed(self) -> None:
+    for fn in self._data_listeners:
+      fn()
+
   def _sense_kernel(self) -> None:
     """GPU kernel sequence for sensing (captured in sense_graph)."""
     assert self._sensor_context is not None
@@ -521,10 +602,10 @@ class Simulation:
     for sensor in ctx.raycast_sensors:
       sensor.raycast_kernel(rc=rc)
 
-  def _should_use_cuda_graph(self) -> bool:
-    """Determine if CUDA graphs can be used based on device and driver version."""
+  def _can_capture_graphs(self) -> bool:
+    """Whether Warp can capture graphs on this device."""
     if not self.wp_device.is_cuda:
-      return False
+      return True  # Warp captures and replays on CPU too.
 
     driver_ver = wp.get_cuda_driver_version()
     has_mempool = wp.is_mempool_enabled(self.wp_device)

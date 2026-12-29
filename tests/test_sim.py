@@ -1,6 +1,7 @@
 """Tests for sim.py."""
 
 import mujoco
+import mujoco_warp as mjwarp
 import numpy as np
 import pytest
 import torch
@@ -47,7 +48,8 @@ def test_simulation_config_is_piped(robot_xml, device):
 
   cfg = SimulationCfg(
     contact_sensor_maxmatch=128,
-    ls_parallel=False,
+    broadphase="sap_tile",
+    broadphase_filter=("plane", "aabb"),
     mujoco=MujocoCfg(
       timestep=0.02,
       integrator="euler",
@@ -84,9 +86,67 @@ def test_simulation_config_is_piped(robot_xml, device):
   assert sim.model.opt.iterations == cfg.mujoco.iterations
   assert sim.model.opt.enableflags & mujoco.mjtEnableBit.mjENBL_ENERGY
 
-  # SimulationCfg should be applied to wp_model.
+  # SimulationCfg's warp-only settings should be applied to wp_model.opt.
   assert sim.wp_model.opt.contact_sensor_maxmatch == cfg.contact_sensor_maxmatch
-  assert sim.wp_model.opt.ls_parallel == cfg.ls_parallel
+  assert sim.wp_model.opt.broadphase == mjwarp.BroadphaseType.SAP_TILE
+  assert sim.wp_model.opt.broadphase_filter == (
+    mjwarp.BroadphaseFilter.PLANE | mjwarp.BroadphaseFilter.AABB
+  )
+
+
+def test_default_broadphase_keeps_put_model_heuristic(robot_xml, device):
+  """Unset broadphase settings should not override put_model's own heuristic."""
+  model = mujoco.MjModel.from_xml_string(robot_xml)
+  heuristic_opt = mjwarp.put_model(model).opt
+
+  sim = Simulation(num_envs=1, cfg=SimulationCfg(), model=model, device=device)
+
+  assert sim.wp_model.opt.broadphase == heuristic_opt.broadphase
+  assert sim.wp_model.opt.broadphase_filter == heuristic_opt.broadphase_filter
+
+
+def test_nccdmax_sizes_ccd_arena(robot_xml, device):
+  """nccdmax sets the CCD arena per world; unset, it follows nconmax."""
+  model = mujoco.MjModel.from_xml_string(robot_xml)
+  num_envs = 3
+
+  sim = Simulation(
+    num_envs=num_envs,
+    cfg=SimulationCfg(nconmax=40, nccdmax=8),
+    model=model,
+    device=device,
+  )
+  assert sim.wp_data.naconmax == 40 * num_envs
+  assert sim.wp_data.naccdmax == 8 * num_envs
+
+  sim = Simulation(
+    num_envs=num_envs, cfg=SimulationCfg(nconmax=40), model=model, device=device
+  )
+  assert sim.wp_data.naccdmax == 40 * num_envs
+
+
+def test_template_pose_contacts_do_not_count_against_nconmax(device):
+  """A template pose that penetrates the scene must not overflow nconmax."""
+  model = mujoco.MjModel.from_xml_string("""
+    <mujoco>
+      <worldbody>
+        <geom type="plane" size="5 5 0.1"/>
+        <body>
+          <freejoint/>
+          <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """)
+
+  sim = Simulation(num_envs=2, cfg=SimulationCfg(nconmax=2), model=model, device=device)
+  assert sim.wp_data.naconmax == 4
+
+
+def test_ls_parallel_is_deprecated():
+  """Setting the removed ls_parallel option warns instead of erroring."""
+  with pytest.warns(DeprecationWarning, match="ls_parallel"):
+    SimulationCfg(ls_parallel=True)
 
 
 def test_sim_reset_restores_initial_state(robot_xml, device):

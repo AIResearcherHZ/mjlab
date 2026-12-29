@@ -14,7 +14,9 @@ from mjlab.managers.observation_manager import (
 from mjlab.utils.noise.noise_cfg import (
   ConstantNoiseCfg,
   NoiseModelWithAdditiveBiasCfg,
+  UniformNoiseCfg,
 )
+from mjlab.utils.noise.noise_model import NoiseModelWithAdditiveBias
 
 
 @pytest.fixture
@@ -235,12 +237,7 @@ def test_noise_tensor_caching(device):
 
 
 def test_shared_term_name_noise_models_are_per_group(mock_env, device):
-  """Each group owns its own noise model instance when they share a term name.
-
-  ConstantNoiseCfg(op="add") shifts the additive-bias tensor by the configured
-  amount on every reset, so each group's observation drifts by its own value
-  after each manager.reset().
-  """
+  """Each group owns its own noise model instance when they share a term name."""
 
   def obs_func(env):
     return torch.zeros((env.num_envs, 3), device=device)
@@ -272,8 +269,102 @@ def test_shared_term_name_noise_models_are_per_group(mock_env, device):
   obs = manager.compute()
   assert isinstance(obs["actor"], torch.Tensor)
   assert isinstance(obs["critic"], torch.Tensor)
-  assert torch.allclose(obs["actor"], torch.full((4, 3), 20.0, device=device))
-  assert torch.allclose(obs["critic"], torch.full((4, 3), -2.0, device=device))
+  assert torch.allclose(obs["actor"], torch.full((4, 3), 10.0, device=device))
+  assert torch.allclose(obs["critic"], torch.full((4, 3), -1.0, device=device))
+
+
+def test_additive_bias_is_resampled_on_reset(device):
+  """Each reset draws a fresh bias instead of accumulating onto the previous one."""
+  model = NoiseModelWithAdditiveBias(
+    NoiseModelWithAdditiveBiasCfg(
+      noise_cfg=ConstantNoiseCfg(bias=0.0),
+      bias_noise_cfg=UniformNoiseCfg(n_min=-0.1, n_max=0.1),
+    ),
+    num_envs=256,
+    device=device,
+  )
+  data = torch.zeros((256, 3), device=device)
+  for _ in range(50):
+    model.reset()
+  assert torch.all(model(data).abs() <= 0.1)
+
+  model.reset(torch.tensor([0], device=device))
+  assert torch.all(model(data).abs() <= 0.1)
+
+
+def test_per_dimension_additive_bias_reset_before_first_call(device):
+  """A per-dimension bias range works when reset runs before the first call."""
+  model = NoiseModelWithAdditiveBias(
+    NoiseModelWithAdditiveBiasCfg(
+      noise_cfg=ConstantNoiseCfg(bias=0.0),
+      bias_noise_cfg=UniformNoiseCfg(n_min=(-0.1, -0.2, -0.3), n_max=(0.1, 0.2, 0.3)),
+    ),
+    num_envs=256,
+    device=device,
+  )
+  data = torch.zeros((256, 3), device=device)
+  model.reset()
+  bias = model(data)
+  assert torch.all(bias.abs() <= torch.tensor([0.1, 0.2, 0.3], device=device))
+
+  model.reset(torch.tensor([0], device=device))
+  assert torch.all(model(data).abs() <= torch.tensor([0.1, 0.2, 0.3], device=device))
+
+
+# (4, 3) has a spatial dimension equal to num_envs.
+@pytest.mark.parametrize(
+  ("shape", "per_component"),
+  [((), True), ((), False), ((4, 3), True), ((4, 3), False)],
+)
+def test_additive_bias_preserves_observation_shape_and_envs(
+  mock_env, device, shape, per_component
+):
+  """Bias stays per-env, including when a spatial dimension equals num_envs."""
+
+  def obs_func(env):
+    return torch.zeros((env.num_envs, *shape), device=device)
+
+  cfg = {
+    "sensor": ObservationGroupCfg(
+      terms={
+        "reading": ObservationTermCfg(
+          func=obs_func,
+          noise=NoiseModelWithAdditiveBiasCfg(
+            noise_cfg=ConstantNoiseCfg(bias=0.0),
+            bias_noise_cfg=UniformNoiseCfg(n_min=-1.0, n_max=1.0),
+            sample_bias_per_component=per_component,
+          ),
+        ),
+      },
+      concatenate_terms=False,
+      enable_corruption=True,
+    ),
+  }
+  manager = ObservationManager(cfg, mock_env)
+  torch.manual_seed(42)
+  manager.reset()
+  observations = manager.compute()["sensor"]
+  assert not isinstance(observations, torch.Tensor)
+  before = observations["reading"].clone()
+  assert before.shape == (mock_env.num_envs, *shape)
+
+  # All spatial components share one bias only when requested.
+  components = before.reshape(mock_env.num_envs, -1)
+  if per_component and components.shape[1] > 1:
+    assert not torch.equal(components[:, 0], components[:, 1])
+  else:
+    torch.testing.assert_close(components, components[:, :1].expand_as(components))
+
+  repeated = manager.compute_group("sensor")
+  assert not isinstance(repeated, torch.Tensor)
+  torch.testing.assert_close(repeated["reading"], before)
+
+  manager.reset(torch.tensor([0], device=device))
+  observations = manager.compute()["sensor"]
+  assert not isinstance(observations, torch.Tensor)
+  after = observations["reading"]
+  assert not torch.equal(after[0], before[0])
+  torch.testing.assert_close(after[1:], before[1:], rtol=0, atol=0)
 
 
 def test_multiple_terms_with_different_noise(mock_env, device):

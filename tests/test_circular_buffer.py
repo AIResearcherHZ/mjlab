@@ -215,3 +215,140 @@ def test_dtype_and_device_preserved(device):
   buffer.append(x)
   assert buffer.buffer.dtype == torch.float32
   assert buffer.buffer.device.type == torch.device(device).type
+
+
+def test_backfill_only_touches_given_rows(device):
+  """backfill writes one frame into all slots of given rows, no pointer advance."""
+  buffer = CircularBuffer(max_len=3, batch_size=3, device=device)
+  buffer.append(torch.tensor([[1.0], [10.0], [100.0]], device=device))
+  buffer.append(torch.tensor([[2.0], [20.0], [200.0]], device=device))
+  buffer.append(torch.tensor([[3.0], [30.0], [300.0]], device=device))
+
+  buffer.reset(batch_ids=torch.tensor([1], device=device))
+  data = torch.tensor([[-1.0], [99.0], [-1.0]], device=device)
+  buffer.backfill(data, torch.tensor([1], device=device))
+
+  result = buffer.buffer
+  assert torch.allclose(
+    result[0].flatten(), torch.tensor([1.0, 2.0, 3.0], device=device)
+  )
+  assert torch.allclose(
+    result[1].flatten(), torch.tensor([99.0, 99.0, 99.0], device=device)
+  )
+  assert torch.allclose(
+    result[2].flatten(), torch.tensor([100.0, 200.0, 300.0], device=device)
+  )
+  assert buffer.current_length.tolist() == [3, 1, 3]
+
+  # Subsequent appends treat the backfilled row normally.
+  buffer.append(torch.tensor([[4.0], [40.0], [400.0]], device=device))
+  result = buffer.buffer
+  assert torch.allclose(
+    result[1].flatten(), torch.tensor([99.0, 99.0, 40.0], device=device)
+  )
+  assert buffer.current_length.tolist() == [3, 2, 3]
+
+
+def test_backfill_initializes_only_selected_rows(device):
+  buffer = CircularBuffer(max_len=2, batch_size=2, device=device)
+  data = torch.tensor([[5.0], [10.0]], device=device)
+  buffer.backfill(data, torch.tensor([0], device=device))
+  assert buffer.current_length.tolist() == [1, 0]
+  assert buffer.buffer.tolist() == [[[5.0], [5.0]], [[0.0], [0.0]]]
+  assert buffer[0].flatten().tolist() == [5.0, 0.0]
+
+  buffer.append(data + 1)
+  assert buffer.current_length.tolist() == [2, 1]
+  assert buffer.buffer.tolist() == [[[5.0], [6.0]], [[11.0], [11.0]]]
+
+
+def test_getitem_lag_clamps_to_oldest_after_wrap(device):
+  buffer = CircularBuffer(max_len=2, batch_size=1, device=device)
+  for v in [1.0, 2.0, 3.0]:
+    buffer.append(torch.tensor([[v]], device=device))
+
+  # Retained frames: [2, 3] (num_pushes exceeds max_len).
+  assert buffer[torch.tensor([0], device=device)].flatten().item() == 3.0
+  assert buffer[torch.tensor([1], device=device)].flatten().item() == 2.0
+  # A lag beyond the retained history clamps to the oldest frame instead of
+  # wrapping around to a newer one.
+  assert buffer[torch.tensor([2], device=device)].flatten().item() == 2.0
+
+
+# peek_append: read-only counterpart to append.
+
+
+def _buffer_state(buffer: CircularBuffer):
+  """Snapshot the mutable state of a buffer for no-mutation assertions."""
+  return (
+    buffer._pointer,
+    buffer._num_pushes.clone(),
+    None if buffer._buffer is None else buffer._buffer.clone(),
+  )
+
+
+def _assert_state_unchanged(buffer: CircularBuffer, before) -> None:
+  pointer, num_pushes, storage = before
+  assert buffer._pointer == pointer
+  assert torch.equal(buffer._num_pushes, num_pushes)
+  if storage is None:
+    assert buffer._buffer is None
+  else:
+    assert buffer._buffer is not None
+    assert torch.equal(buffer._buffer, storage)
+
+
+@pytest.mark.parametrize("max_len", [1, 3])
+@pytest.mark.parametrize("num_appends", [0, 2, 5])
+def test_peek_append_matches_real_append(device, max_len, num_appends):
+  """peek_append yields exactly the window a real append would, mutating nothing."""
+  torch.manual_seed(0)
+  batch_size = 3
+  peeked = CircularBuffer(max_len=max_len, batch_size=batch_size, device=device)
+  for _ in range(num_appends):
+    peeked.append(torch.randn(batch_size, 2, device=device))
+
+  new_frame = torch.randn(batch_size, 2, device=device)
+
+  # Reference: a clone that actually appends.
+  reference = CircularBuffer(max_len=max_len, batch_size=batch_size, device=device)
+  if peeked._buffer is not None:
+    reference._buffer = peeked._buffer.clone()
+  reference._pointer = peeked._pointer
+  reference._num_pushes = peeked._num_pushes.clone()
+  reference.append(new_frame)
+
+  before = _buffer_state(peeked)
+  window = peeked.peek_append(new_frame)
+
+  assert window.shape == (batch_size, max_len, 2)
+  assert torch.allclose(window, reference.buffer)
+  # peek_append must not mutate the buffer it was called on.
+  _assert_state_unchanged(peeked, before)
+
+
+def test_peek_append_backfills_reset_rows(device):
+  """A row reset since its last push is backfilled with the peeked frame."""
+  buffer = CircularBuffer(max_len=3, batch_size=2, device=device)
+  buffer.append(torch.tensor([[1.0], [10.0]], device=device))
+  buffer.append(torch.tensor([[2.0], [20.0]], device=device))
+  buffer.reset(batch_ids=torch.tensor([1], device=device))
+
+  before = _buffer_state(buffer)
+  window = buffer.peek_append(torch.tensor([[3.0], [50.0]], device=device))
+
+  # Row 0 (not reset): oldest dropped, newest appended -> [1, 2, 3].
+  assert torch.allclose(window[0], torch.tensor([[1.0], [2.0], [3.0]], device=device))
+  # Row 1 (reset, num_pushes==0): backfilled with 50.
+  assert torch.allclose(
+    window[1], torch.tensor([[50.0], [50.0], [50.0]], device=device)
+  )
+  _assert_state_unchanged(buffer, before)
+
+
+def test_peek_append_batch_size_validation(device):
+  """peek_append rejects a mismatched batch size."""
+  buffer = CircularBuffer(max_len=2, batch_size=2, device=device)
+  buffer.append(torch.tensor([[1.0], [2.0]], device=device))
+  with pytest.raises(ValueError, match="batch size"):
+    buffer.peek_append(torch.tensor([[1.0]], device=device))

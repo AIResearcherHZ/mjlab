@@ -52,7 +52,7 @@ class ObservationTermCfg(ManagerTermBaseCfg):
 
   delay_per_env_phase: bool = True
   """If True and update_period > 0, stagger update timing across envs to avoid
-  synchronized resampling."""
+  synchronized resampling. Ignored when delay_per_env is False."""
 
   history_length: int = 0
   """Number of past observations to keep in history. 0 = no history."""
@@ -151,9 +151,10 @@ class ObservationManager(ManagerBase):
     msg = f"<ObservationManager> contains {len(self._group_obs_term_names)} groups.\n"
     for group_name, group_dim in self._group_obs_dim.items():
       table = PrettyTable()
-      table.title = f"Active Observation Terms in Group: '{group_name}'"
+      title = f"Active Observation Terms in Group: '{group_name}'"
       if self._group_obs_concatenate[group_name]:
-        table.title += f" (shape: {group_dim})"  # type: ignore
+        title += f" (shape: {group_dim})"
+      table.title = title
       table.field_names = ["Index", "Name", "Shape"]
       table.align["Name"] = "l"
       obs_terms = zip(
@@ -190,7 +191,7 @@ class ObservationManager(ManagerBase):
         buffers = obs_buffer[group_name]
         assert isinstance(buffers, dict)
         for name, term in buffers.items():
-          terms.append((group_name + "-" + name, term[env_idx].cpu().tolist()))  # type: ignore[unsupported-operator]
+          terms.append((group_name + "-" + name, term[env_idx].cpu().tolist()))
         continue
 
       idx = 0
@@ -303,8 +304,28 @@ class ObservationManager(ManagerBase):
     return torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
 
   def compute(
-    self, update_history: bool = False
+    self,
+    update_history: bool = False,
+    env_ids: torch.Tensor | None = None,
+    peek: bool = False,
   ) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
+    """Compute observations for all groups.
+
+    With env_ids=None (the per-step path), history and delay buffers advance
+    for all envs. With env_ids (the reset path), only the reset envs' buffers
+    receive their post-reset frame (a backfill); other envs' buffers, delay
+    schedules, and lag draws are untouched, so a partial reset does not
+    advance their observation timelines.
+    """
+    assert env_ids is None or update_history, (
+      "env_ids is only meaningful with update_history=True (the reset path)."
+    )
+    if peek:
+      return {
+        group_name: self.compute_group(group_name, peek=True)
+        for group_name in self._group_obs_term_names
+      }
+
     # Return cached observations if not updating and cache exists.
     # This prevents double-pushing to delay buffers when compute() is called
     # multiple times per control step (e.g., in get_observations() after step()).
@@ -313,13 +334,22 @@ class ObservationManager(ManagerBase):
 
     obs_buffer: dict[str, torch.Tensor | dict[str, torch.Tensor]] = dict()
     for group_name in self._group_obs_term_names:
-      obs_buffer[group_name] = self.compute_group(group_name, update_history)
+      obs_buffer[group_name] = self.compute_group(group_name, update_history, env_ids)
     self._obs_buffer = obs_buffer
     return obs_buffer
 
   def compute_group(
-    self, group_name: str, update_history: bool = False
+    self,
+    group_name: str,
+    update_history: bool = False,
+    env_ids: torch.Tensor | None = None,
+    peek: bool = False,
   ) -> torch.Tensor | dict[str, torch.Tensor]:
+    """Compute observations for a single group.
+
+    With ``peek=True``, return what the observation would be without noise, leaving
+    the delay and history buffers and the RNG untouched.
+    """
     group_cfg = self.cfg[group_name]
     group_term_names = self._group_obs_term_names[group_name]
     group_obs: dict[str, torch.Tensor] = {}
@@ -328,10 +358,12 @@ class ObservationManager(ManagerBase):
     )
     for term_name, term_cfg in obs_terms:
       obs: torch.Tensor = term_cfg.func(self._env, **term_cfg.params).clone()
-      if isinstance(term_cfg.noise, noise_cfg.NoiseCfg):
-        obs = term_cfg.noise.apply(obs)
-      elif isinstance(term_cfg.noise, noise_cfg.NoiseModelCfg):
-        obs = self._group_obs_class_instances[group_name][term_name](obs)
+      # Noise draws from the global RNG and noise models carry per-step state.
+      if not peek:
+        if isinstance(term_cfg.noise, noise_cfg.NoiseCfg):
+          obs = term_cfg.noise.apply(obs)
+        elif isinstance(term_cfg.noise, noise_cfg.NoiseModelCfg):
+          obs = self._group_obs_class_instances[group_name][term_name](obs)
       if term_cfg.clip:
         obs = obs.clip_(min=term_cfg.clip[0], max=term_cfg.clip[1])
       if term_cfg.scale is not None:
@@ -347,17 +379,30 @@ class ObservationManager(ManagerBase):
 
       if term_cfg.delay_max_lag > 0:
         delay_buffer = self._group_obs_term_delay_buffer[group_name][term_name]
-        delay_buffer.append(obs)
-        obs = delay_buffer.compute()
+        if peek:
+          obs = delay_buffer.peek_append(obs)
+        elif env_ids is None or not delay_buffer.is_initialized:
+          delay_buffer.append(obs)
+          obs = delay_buffer.compute()
+        else:
+          delay_buffer.backfill(obs, env_ids)
+          obs = delay_buffer.peek()
       if term_cfg.history_length > 0:
         circular_buffer = self._group_obs_term_history_buffer[group_name][term_name]
-        if update_history or not circular_buffer.is_initialized:
-          circular_buffer.append(obs)
+        if peek:
+          history = circular_buffer.peek_append(obs)
+        else:
+          if env_ids is None or not circular_buffer.is_initialized:
+            if update_history or not circular_buffer.is_initialized:
+              circular_buffer.append(obs)
+          else:
+            circular_buffer.backfill(obs, env_ids)
+          history = circular_buffer.buffer
 
         if term_cfg.flatten_history_dim:
-          group_obs[term_name] = circular_buffer.buffer.reshape(self._env.num_envs, -1)
+          group_obs[term_name] = history.reshape(self._env.num_envs, -1)
         else:
-          group_obs[term_name] = circular_buffer.buffer
+          group_obs[term_name] = history
       else:
         group_obs[term_name] = obs
 
@@ -446,9 +491,9 @@ class ObservationManager(ManagerBase):
         obs_dims = tuple(term_cfg.func(self._env, **term_cfg.params).shape)
 
         if term_cfg.scale is not None:
-          term_cfg.scale = torch.tensor(
+          term_cfg.scale = torch.as_tensor(
             term_cfg.scale, dtype=torch.float, device=self._env.device
-          )
+          ).clone()
 
         if term_cfg.noise is not None and isinstance(
           term_cfg.noise, noise_cfg.NoiseModelCfg

@@ -1,3 +1,4 @@
+import math
 from typing import Any
 
 import numpy as np
@@ -68,8 +69,11 @@ class MotionLoader:
 
   def _interpolate_motion(self):
     """Interpolates the motion to the output fps."""
-    times = torch.arange(
-      0, self.duration, self.output_dt, device=self.device, dtype=torch.float32
+    # Include the end point when it lands on the output grid. The tolerance stops
+    # float rounding from dropping it (e.g. 2.3 / 0.02 = 114.99999999999999).
+    num_frames = math.floor(self.duration / self.output_dt + 1e-6) + 1
+    times = (
+      torch.arange(num_frames, device=self.device, dtype=torch.float32) * self.output_dt
     )
     self.output_frames = times.shape[0]
     index_0, index_1, blend = self._compute_frame_blend(times)
@@ -141,6 +145,11 @@ class MotionLoader:
     Returns:
       shape (B, 3).
     """
+    if rotations.shape[0] == 2:
+      # Only one interval is available; use its velocity at both endpoints.
+      q_rel = quat_mul(rotations[1:], quat_conjugate(rotations[:1]))
+      return (axis_angle_from_quat(q_rel) / dt).repeat(2, 1)
+
     q_prev, q_next = rotations[:-2], rotations[2:]
     q_rel = quat_mul(q_next, quat_conjugate(q_prev))  # shape (B−2, 4)
 

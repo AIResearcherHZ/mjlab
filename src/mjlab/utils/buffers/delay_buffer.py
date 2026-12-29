@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
 import torch
 
 from mjlab.utils.buffers import CircularBuffer
@@ -55,6 +53,10 @@ class DelayBuffer:
       Even when an update would occur, keep previous lag with 20% chance.
       Creates temporal correlation in delay patterns.
 
+    **First step**
+      The first compute() after creation or reset always samples a lag, ignoring
+      update phase and hold_prob, unless set_lags() was called first.
+
   Per-Environment vs Shared Lags
   ==============================
 
@@ -67,12 +69,14 @@ class DelayBuffer:
     **per_env=False**
       All environments share one sampled lag:
         All batches: lag=2 → all return obs from t-2
+      The lag and its update schedule belong to the whole batch, so per_env_phase
+      is ignored and a partial reset leaves them untouched.
 
   Reset Behavior
   ==============
 
     reset(batch_ids=[1]) clears history for specified environments:
-      - Sets lag and step counter to zero
+      - Sets lag and step counter to zero (per_env=True only)
       - Clears circular buffer for those rows
       - Next append backfills their history with first new value
       - Until that append, compute() returns zeros for reset rows
@@ -147,6 +151,7 @@ class DelayBuffer:
     self.update_period = update_period
     self.per_env_phase = per_env_phase
     self.generator = generator
+    self._staggered = per_env and per_env_phase and update_period > 0
 
     buffer_size = max_lag + 1 if max_lag > 0 else 1
     self._buffer = CircularBuffer(
@@ -154,8 +159,10 @@ class DelayBuffer:
     )
     self._current_lags = torch.zeros(batch_size, dtype=torch.long, device=device)
     self._step_count = torch.zeros(batch_size, dtype=torch.long, device=device)
+    # Rows whose lag has not been sampled or set since creation or reset.
+    self._needs_lag = torch.ones(batch_size, dtype=torch.bool, device=device)
 
-    if update_period > 0 and per_env_phase:
+    if self._staggered:
       self._phase_offsets = torch.randint(
         0,
         update_period,
@@ -169,7 +176,7 @@ class DelayBuffer:
 
   @property
   def is_initialized(self) -> bool:
-    """Check if buffer has been initialized with at least one append."""
+    """Check if storage has been initialized by append or backfill."""
     return self._buffer.is_initialized
 
   @property
@@ -180,7 +187,7 @@ class DelayBuffer:
   def set_lags(
     self,
     lags: torch.Tensor,
-    batch_ids: Sequence[int] | torch.Tensor | slice | None = None,
+    batch_ids: list[int] | torch.Tensor | slice | None = None,
   ) -> None:
     """Set lag values for specified environments.
 
@@ -190,10 +197,9 @@ class DelayBuffer:
     """
     idx = slice(None) if batch_ids is None else batch_ids
     self._current_lags[idx] = lags.clamp(self.min_lag, self.max_lag)
+    self._needs_lag[idx] = False
 
-  def reset(
-    self, batch_ids: Sequence[int] | torch.Tensor | slice | None = None
-  ) -> None:
+  def reset(self, batch_ids: list[int] | torch.Tensor | slice | None = None) -> None:
     """Reset specified environments to initial state.
 
     Args:
@@ -204,10 +210,14 @@ class DelayBuffer:
       batch_ids = list(indices)
 
     self._buffer.reset(batch_ids=batch_ids)
+    # A shared lag belongs to the whole batch, so only a full reset clears it.
+    if not self.per_env and batch_ids is not None:
+      return
     idx = slice(None) if batch_ids is None else batch_ids
     self._current_lags[idx] = 0
+    self._needs_lag[idx] = True
     self._step_count[idx] = 0
-    if self.update_period > 0 and self.per_env_phase:
+    if self._staggered:
       new_phases = torch.randint(
         0,
         self.update_period,
@@ -226,8 +236,44 @@ class DelayBuffer:
     """
     self._buffer.append(data)
 
+  def backfill(self, data: torch.Tensor, batch_ids: torch.Tensor) -> None:
+    """Backfill the given rows with one frame, without advancing time.
+
+    Used after a partial reset: the reset rows (whose lags and step counters
+    were just zeroed by reset) get their first post-reset frame while the
+    remaining rows keep their history, lags, and update schedule intact.
+
+    Args:
+      data: Tensor of shape (batch_size, ...); only rows at batch_ids are read.
+      batch_ids: Batch indices to backfill.
+    """
+    self._buffer.backfill(data, batch_ids)
+
+  def peek_append(self, data: torch.Tensor) -> torch.Tensor:
+    """Return the delayed observation after ``append(data)``, without appending.
+
+    Unlike :meth:`compute`, this reuses the current lags instead of resampling them.
+
+    Args:
+      data: Observation tensor of shape (batch_size, ...).
+
+    Returns:
+      Delayed observation of shape (batch_size, ...).
+    """
+    window = self._buffer.peek_append(data)  # (batch, buf_len, ...), chronological.
+    buf_len = window.shape[1]
+    # Valid history length after the hypothetical append, capped at capacity.
+    length_post = (self._buffer.current_length + 1).clamp_max(buf_len)
+    valid_lags = torch.minimum(self._current_lags, length_post - 1).clamp_min(0)
+    # Newest frame sits at window index buf_len - 1; lag L is L frames before it.
+    gather_idx = (buf_len - 1) - valid_lags
+    batch_idx = torch.arange(self.batch_size, device=self.device)
+    return window[batch_idx, gather_idx]
+
   def compute(self) -> torch.Tensor:
     """Compute delayed observation for current step.
+
+    Advances the lag update schedule, then returns the delayed observation.
 
     Returns:
       Delayed observation with shape (batch_size, ...).
@@ -236,6 +282,19 @@ class DelayBuffer:
       raise RuntimeError("Buffer not initialized. Call append() first.")
 
     self._update_lags()
+    return self.peek()
+
+  def peek(self) -> torch.Tensor:
+    """Return the delayed observation using current lags, without advancing.
+
+    Unlike compute, this neither steps the update schedule nor resamples lags,
+    so it is safe to call outside the once-per-step cadence.
+
+    Returns:
+      Delayed observation with shape (batch_size, ...).
+    """
+    if not self.is_initialized:
+      raise RuntimeError("Buffer not initialized. Call append() first.")
 
     # Clamp lags to valid range [0, buffer_length - 1].
     # Buffer may not be full yet (e.g., only 2 frames but sampled lag=3).
@@ -253,8 +312,8 @@ class DelayBuffer:
       should_update = phase_adjusted_count == 0
     else:
       should_update = torch.ones(self.batch_size, dtype=torch.bool, device=self.device)
-    new_lags = self._sample_lags(should_update)
-    self._current_lags = torch.where(should_update, new_lags, self._current_lags)
+    self._current_lags = self._sample_lags(should_update)
+    self._needs_lag.zero_()
     self._step_count += 1
 
   def _sample_lags(self, mask: torch.Tensor) -> torch.Tensor:
@@ -287,17 +346,19 @@ class DelayBuffer:
       candidate_lags = shared_lag.expand(self.batch_size)
 
     if self.hold_prob > 0.0:
-      should_sample = (
-        torch.rand(
-          self.batch_size,
-          dtype=torch.float32,
-          device=self.device,
-          generator=self.generator,
-        )
-        >= self.hold_prob
+      # In shared mode the hold decision is shared too, otherwise some envs would
+      # adopt the new lag while others keep their old one.
+      draws = torch.rand(
+        self.batch_size if self.per_env else 1,
+        dtype=torch.float32,
+        device=self.device,
+        generator=self.generator,
       )
+      should_sample = (draws >= self.hold_prob).expand(self.batch_size)
       update_mask = mask & should_sample
     else:
       update_mask = mask
 
+    # Rows without a lag have nothing to hold, so they always take the new sample.
+    update_mask = update_mask | self._needs_lag
     return torch.where(update_mask, candidate_lags, self._current_lags)

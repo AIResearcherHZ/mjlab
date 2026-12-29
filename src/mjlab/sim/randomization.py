@@ -8,12 +8,12 @@ import warp as wp
 
 @wp.kernel(module="unique")
 def repeat_array_kernel(
-  src: wp.array(dtype=Any),  # type: ignore
+  src: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
   nelems_per_world: int,
-  dst: wp.array(dtype=Any),  # type: ignore
+  dst: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
 ):
   tid = wp.tid()
-  src_idx = tid % nelems_per_world  # type: ignore[operator]
+  src_idx = tid % nelems_per_world  # ty: ignore[unsupported-operator]
   dst[tid] = src[src_idx]
 
 
@@ -25,17 +25,14 @@ def expand_model_fields(
   if nworld == 1:
     return
 
-  def tile(x: wp.array) -> wp.array | wp.array2d | wp.array3d | wp.array4d:
+  def tile(x: wp.array[Any, Any]) -> wp.array[Any, Any]:
     # Create new array with same shape but first dim multiplied by nworld.
     new_shape = list(x.shape)
     new_shape[0] = nworld
-    wp_array = {1: wp.array, 2: wp.array2d, 3: wp.array3d, 4: wp.array4d}[
-      len(new_shape)
-    ]
-    dst = wp_array(shape=new_shape, dtype=x.dtype, device=x.device)
+    dst = wp.array(shape=new_shape, dtype=x.dtype, device=x.device)
 
     src_flat = x.flatten()
-    dst_flat = dst.flatten()  # type: ignore[possibly-missing-attribute]
+    dst_flat = dst.flatten()
 
     # Launch kernel to repeat data, one thread per destination element.
     n_elems_per_world = dst_flat.shape[0] // nworld

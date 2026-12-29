@@ -154,6 +154,25 @@ class ManagerBasedRlEnvCfg:
   their own training loop (or a wrapper that handles the reset between steps).
   """
 
+  capture_terminal_observations: bool = False
+  """Whether to store the pre-reset observation of done environments under auto-reset.
+
+  On steps where at least one environment resets, ``extras["terminal"]`` holds::
+
+    {
+      "env_ids": LongTensor,                  # done environment indices, shape [k]
+      "observations": {group: Tensor, ...},   # same groups as obs, with k rows
+    }
+
+  Delay and history are applied, but noise is not. Terms that depend on commands use
+  the command from the previous control step.
+
+  These steps run one extra ``forward()`` and ``sense()``, and evaluate observation
+  terms one extra time for all envs. Terms that keep state across calls or draw
+  random numbers will advance twice, so avoid combining them with this flag. Has no
+  effect when ``auto_reset=False``, where the returned observation is already terminal.
+  """
+
   scale_rewards_by_dt: bool = True
   """Whether to multiply rewards by the environment step duration (dt).
 
@@ -167,7 +186,7 @@ class ManagerBasedRlEnv:
   """Manager-based RL environment."""
 
   is_vector_env = True
-  metadata = {
+  metadata: dict[str, Any] = {
     "render_modes": [None, "rgb_array"],
     "mujoco_version": mujoco.__version__,
     "warp_version": wp.config.version,
@@ -191,6 +210,8 @@ class ManagerBasedRlEnv:
     self._manual_reset_pending = torch.zeros(
       self.cfg.scene.num_envs, dtype=torch.bool, device=device
     )
+    # Scratch buffer for per-env command dt; see step().
+    self._command_dt = torch.zeros(self.cfg.scene.num_envs, device=device)
 
     # Initialize scene and simulation.
     self.scene = Scene(self.cfg.scene, device=device)
@@ -206,7 +227,9 @@ class ManagerBasedRlEnv:
       mj_model=self.sim.mj_model,
       model=self.sim.model,
       data=self.sim.data,
+      render_backend=self.cfg.sim.render_backend,
     )
+    self.sim.add_data_listener(self.scene.invalidate_sensor_caches)
 
     # Wire sensor context to simulation for sense_graph.
     if self.scene.sensor_context is not None:
@@ -366,12 +389,19 @@ class ManagerBasedRlEnv:
     if seed is not None:
       self.seed(seed)
     self.extras["log"] = dict()
+    self.extras.pop("terminal", None)
     self._reset_idx(env_ids)
-    self.scene.write_data_to_sim()
+    self.scene.write_data_to_sim(env_ids=env_ids)
     self.sim.forward()
-    self.command_manager.compute(dt=0.0)
+    # Scoped to env_ids so a partial reset does not advance stateful commands in the
+    # other envs.
+    self.command_manager.compute(dt=0.0, env_ids=env_ids)
     self.sim.sense()
-    self.obs_buf = self.observation_manager.compute(update_history=True)
+    # Scoped to env_ids: only the reset envs' history/delay buffers receive
+    # the post-reset frame; other envs' observation timelines are untouched.
+    self.obs_buf = self.observation_manager.compute(
+      update_history=True, env_ids=env_ids
+    )
     self.recorder_manager.record_post_reset(env_ids)
     return self.obs_buf, self.extras
 
@@ -393,20 +423,28 @@ class ManagerBasedRlEnv:
     for *all* envs: non-reset envs pick up post-decimation kinematics, reset envs
     pick up post-reset kinematics.
 
-    The tradeoff is that termination and reward managers see derived quantities that
-    are stale by one physics substep (the last ``mj_step`` ran ``mj_forward`` from
-    *pre*-integration ``qpos``). In practice, the staleness is negligible for reward
-    shaping and termination checks. Critically, the staleness is *consistent*: every
-    env, every step, always sees the same lag, so the MDP is well-defined and the
-    value function can learn the correct mapping.
+    The tradeoff is that termination, reward, and step/interval event managers see
+    derived quantities that are stale by one physics substep (the last ``mj_step``
+    ran ``mj_forward`` from *pre*-integration ``qpos``). In practice, the staleness
+    is negligible for reward shaping, termination checks, and event perturbations.
+    Critically, the staleness is *consistent*: every env, every step, always sees
+    the same lag, so the MDP is well-defined and the value function can learn the
+    correct mapping.
+
+    **Auto-reset parity.** Auto-reset reproduces the explicit ``reset()`` flow:
+    events fire on the terminal state before the reset, and freshly reset envs
+    advance commands with ``dt=0`` so their timers start full.
 
     .. note::
 
-      Event and command authors do not need to call ``sim.forward()`` themselves.
-      This method handles it. The only constraint is: do not read derived quantities
-      (``root_link_pose_w``, ``body_link_vel_w``, etc.) in the same function that
-      writes state (``write_root_state_to_sim``, ``write_joint_state_to_sim``,
-      etc.). See :ref:`faq` for details.
+      Events and reset-path resamples all run *before* ``forward()``, so state
+      they write (e.g. a velocity push) is refreshed automatically and visible
+      in this step's observations. Command updates run *after*
+      the call, so a command that writes sim state must refresh derived
+      quantities itself (see ``MotionCommand._update_command``). In all cases,
+      do not read derived quantities (``root_link_pose_w``, ``body_link_vel_w``,
+      etc.) in the same function that writes state (``write_root_state_to_sim``,
+      ``write_joint_state_to_sim``, etc.). See :ref:`faq` for details.
     """
     if not self.cfg.auto_reset and torch.any(self._manual_reset_pending):
       pending_ids = self._manual_reset_pending.nonzero(as_tuple=False).squeeze(-1)
@@ -416,6 +454,7 @@ class ManagerBasedRlEnv:
       )
 
     self.extras["log"] = dict()
+    self.extras.pop("terminal", None)
     self.action_manager.process_action(action.to(self.device))
 
     for _ in range(self.cfg.decimation):
@@ -440,12 +479,26 @@ class ManagerBasedRlEnv:
     self.reward_buf = self.reward_manager.compute(dt=self.step_dt)
     self.metrics_manager.compute()
 
+    # Events fire before auto-reset, on the terminal state, matching the
+    # explicit flow. Staleness and forward() rules are the same as for
+    # termination/reward (see docstring above).
+    if "step" in self.event_manager.available_modes:
+      self.event_manager.apply(mode="step", dt=self.step_dt)
+    if "interval" in self.event_manager.available_modes:
+      self.event_manager.apply(mode="interval", dt=self.step_dt)
+
     # Reset envs that terminated/timed-out and log the episode info.
     reset_env_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
+    if (
+      self.cfg.capture_terminal_observations
+      and self.cfg.auto_reset
+      and len(reset_env_ids) > 0
+    ):
+      self._store_terminal_observations(reset_env_ids)
     if self.cfg.auto_reset and len(reset_env_ids) > 0:
       self.recorder_manager.record_pre_reset(reset_env_ids)
       self._reset_idx(reset_env_ids)
-      self.scene.write_data_to_sim()
+      self.scene.write_data_to_sim(env_ids=reset_env_ids)
 
     # Single forward() call: recompute derived quantities from current
     # qpos/qvel for every env. For non-reset envs this resolves the
@@ -453,12 +506,15 @@ class ManagerBasedRlEnv:
     # the freshly written reset state.
     self.sim.forward()
 
-    self.command_manager.compute(dt=self.step_dt)
-
-    if "step" in self.event_manager.available_modes:
-      self.event_manager.apply(mode="step", dt=self.step_dt)
-    if "interval" in self.event_manager.available_modes:
-      self.event_manager.apply(mode="interval", dt=self.step_dt)
+    # Pass dt=0 for freshly reset envs so their command timers start full,
+    # matching reset().
+    if self.cfg.auto_reset and len(reset_env_ids) > 0:
+      command_dt = self._command_dt
+      command_dt.fill_(self.step_dt)
+      command_dt[reset_env_ids] = 0.0
+      self.command_manager.compute(dt=command_dt)
+    else:
+      self.command_manager.compute(dt=self.step_dt)
 
     self.sim.sense()
     self.obs_buf = self.observation_manager.compute(update_history=True)
@@ -589,3 +645,31 @@ class ManagerBasedRlEnv:
     # reset the episode length buffer.
     self.episode_length_buf[env_ids] = 0
     self._manual_reset_pending[env_ids] = False
+
+  def _store_terminal_observations(self, env_ids: torch.Tensor) -> None:
+    """Store the pre-reset observation of ``env_ids`` in extras.
+
+    The extra forward() does not perturb the simulation: it stores qacc as the
+    warm start, and re-solving from there reproduces the same qacc.
+    """
+    self.sim.forward()
+    self.sim.sense()
+    terminal_obs = self.observation_manager.compute(peek=True)
+    self.extras["terminal"] = {
+      "env_ids": env_ids.clone(),
+      "observations": _select_env_observations(terminal_obs, env_ids),
+    }
+
+
+def _select_env_observations(
+  obs: dict[str, torch.Tensor | dict[str, torch.Tensor]],
+  env_ids: torch.Tensor,
+) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
+  """Copy the rows for ``env_ids`` from an observation dict."""
+  selected: dict[str, torch.Tensor | dict[str, torch.Tensor]] = {}
+  for group, value in obs.items():
+    if isinstance(value, torch.Tensor):
+      selected[group] = value[env_ids].clone()
+    else:
+      selected[group] = {k: v[env_ids].clone() for k, v in value.items()}
+  return selected

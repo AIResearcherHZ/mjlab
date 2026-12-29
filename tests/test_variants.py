@@ -18,14 +18,48 @@ from mjlab.entity.variants import (
   VariantGeomSpec,
   VariantSlot,
   allocate_worlds,
+  build_merged_variant_spec,
   build_variant_model,
 )
+from mjlab.sim.sim import Simulation, SimulationCfg
+from mjlab.utils.lab_api.math import matrix_from_quat
 from mjlab.viewer.model_sync import (
   disable_model_sameframe_shortcuts,
   sync_model_fields,
 )
 
 # Helpers: variant specs with visual + collision mesh geoms.
+
+
+@pytest.mark.parametrize("maxhullvert, expected_vertices", [(8, 8), (-1, 162)])
+def test_merged_variants_preserve_mesh_hull_limits(maxhullvert, expected_vertices):
+  def make_spec(num_geoms: int) -> mujoco.MjSpec:
+    spec = mujoco.MjSpec()
+    mesh = spec.add_mesh(name="sphere")
+    mesh.make_sphere(subdivision=2)
+    mesh.maxhullvert = maxhullvert
+    body = spec.worldbody.add_body(name="prop")
+    body.add_freejoint()
+    for i in range(num_geoms):
+      body.add_geom(
+        type=mujoco.mjtGeom.mjGEOM_MESH,
+        meshname="sphere",
+        pos=[i * 0.2, 0, 0],
+      )
+    return spec
+
+  cfg = VariantEntityCfg(
+    variants={"first": lambda: make_spec(1), "second": lambda: make_spec(2)}
+  )
+  spec, _ = build_merged_variant_spec(cfg)
+  assert [mesh.maxhullvert for mesh in spec.meshes] == [maxhullvert, maxhullvert]
+
+  # The second variant's extra slot makes both meshes collision-referenced
+  # in the merged model, so both compiled hulls must retain their vertex cap.
+  model = spec.compile()
+  for graph_adr in model.mesh_graphadr:
+    assert graph_adr >= 0
+    assert model.mesh_graph[graph_adr] == expected_vertices
 
 
 def _sphere_2col_spec() -> mujoco.MjSpec:
@@ -454,7 +488,7 @@ def _spec_with_primitive(primitive_role: str = "collision") -> mujoco.MjSpec:
 def _spec_with_diagonal_inertia() -> mujoco.MjSpec:
   spec = _simple_sphere_spec()
   body = list(spec.worldbody.bodies)[0]
-  body.explicitinertial = 1
+  body.explicitinertial = True
   body.mass = 1.0
   body.ipos = np.array([0.0, 0.0, 0.0])
   body.inertia = np.array([0.001, 0.001, 0.001])
@@ -465,7 +499,7 @@ def _spec_with_diagonal_inertia() -> mujoco.MjSpec:
 def _spec_with_fullinertia() -> mujoco.MjSpec:
   spec = _simple_sphere_spec()
   body = list(spec.worldbody.bodies)[0]
-  body.explicitinertial = 1
+  body.explicitinertial = True
   body.mass = 1.0
   body.ipos = np.array([0.0, 0.0, 0.0])
   body.fullinertia = np.array([0.001, 0.001, 0.001, 0.0, 0.0, 0.0])
@@ -1168,6 +1202,45 @@ def test_padding_slots_get_disabled():
   assert all(d >= 0 for d in sphere_dataid[:3])
 
 
+def _box_spec(half: float) -> mujoco.MjSpec:
+  """Box mesh with faces (MuJoCo builds a hull for a faceless mesh regardless)."""
+  spec = mujoco.MjSpec()
+  m = spec.add_mesh()
+  m.name = "box"
+  corners = [
+    (x, y, z) for x in (-half, half) for y in (-half, half) for z in (-half, half)
+  ]
+  m.uservert = [c for corner in corners for c in corner]
+  m.userface = [
+    0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5, 0, 4, 5, 0, 5, 1,
+    2, 3, 7, 2, 7, 6, 0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3,
+  ]  # fmt: skip
+  body = spec.worldbody.add_body()
+  body.name = "prop"
+  body.add_freejoint()
+  site = body.add_site()
+  site.name = "tip"
+  g = body.add_geom()
+  g.name = "col"
+  g.type = mujoco.mjtGeom.mjGEOM_MESH
+  g.meshname = "box"
+  return spec
+
+
+def test_every_variant_collision_mesh_has_hull():
+  """Every variant's collision mesh has the hull polygons multi-contact reads."""
+  scene_spec, vi = _build_scene_with_variants(
+    lambda: _box_spec(0.02), lambda: _box_spec(0.03)
+  )
+  result = build_variant_model(scene_spec, 4, vi)
+
+  slot_geom = f"object/{vi[0][1].slots[0].template_geom_name}"
+  gid = mujoco.mj_name2id(result.mj_model, mujoco.mjtObj.mjOBJ_GEOM, slot_geom)
+  dataid = result.wp_model.geom_dataid.numpy()[:, gid]
+  assert len(set(dataid)) == 2
+  assert np.all(result.wp_model.mesh_polynum.numpy()[dataid] > 0)
+
+
 def test_dependent_fields_match_individual_compilation():
   """Per-world body_mass matches independently compiled variant models."""
   scene_spec, vi = _build_scene_with_variants(_simple_sphere_spec, _simple_cone_spec)
@@ -1225,7 +1298,7 @@ def test_select_default_values_uses_per_world_variant_defaults():
       mesh.make_sphere(subdivision=1)
     body = spec.worldbody.add_body(name="prop")
     body.add_freejoint()
-    body.explicitinertial = 1
+    body.explicitinertial = True
     body.mass = mass
     body.ipos[:] = (0.0, 0.0, 0.0)
     body.inertia[:] = inertia
@@ -1373,7 +1446,7 @@ def test_viser_builds_per_world_mesh_handles_for_variants():
     assert sum(len(mg.env_ids) for mg in groups) >= env.num_envs
 
     body_xpos = env.sim.data.xpos.cpu().numpy()
-    body_xmat = env.sim.data.xmat.cpu().numpy()
+    body_xmat = matrix_from_quat(env.sim.data.xquat.cpu()).numpy()
     mocap_pos = (
       env.sim.data.mocap_pos.cpu().numpy() if env.sim.mj_model.nmocap > 0 else None
     )
@@ -1506,7 +1579,7 @@ def test_viser_convex_hulls_are_per_variant():
     )
 
     body_xpos = env.sim.data.xpos.cpu().numpy()
-    body_xmat = env.sim.data.xmat.cpu().numpy()
+    body_xmat = matrix_from_quat(env.sim.data.xquat.cpu()).numpy()
     scene.show_convex_hull = True
     scene.show_only_selected = True
     for target_env in range(env.num_envs):
@@ -1542,7 +1615,7 @@ def _explicit_mass_variant(
     mesh.make_sphere(subdivision=1)
   body = spec.worldbody.add_body(name="prop")
   body.add_freejoint()
-  body.explicitinertial = 1
+  body.explicitinertial = True
   body.mass = mass
   body.ipos[:] = (0.0, 0.0, 0.0)
   body.inertia[:] = (1e-4, 1e-4, 1e-4)
@@ -1742,6 +1815,15 @@ def test_sameframe_fix_makes_host_forward_match_variant():
   disable_model_sameframe_shortcuts(base_model)
   mujoco.mj_forward(base_model, base_data)
   np.testing.assert_allclose(base_data.geom_xpos, cone_data.geom_xpos, atol=1e-6)
+
+
+def test_sync_model_fields_skips_empty_fields():
+  """Expanded camera fields of a model without cameras do not break viewer sync."""
+  model = _simple_sphere_spec().compile()
+  assert model.ncam == 0
+  sim = Simulation(num_envs=2, cfg=SimulationCfg(), model=model, device="cpu")
+  sim.expand_model_fields(("cam_pos0", "cam_mat0"))
+  sync_model_fields(model, sim.model, {"cam_pos0", "cam_mat0"}, env_idx=1)
 
 
 def test_sync_model_fields_copies_only_requested_env_fields():
